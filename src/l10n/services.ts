@@ -26,6 +26,7 @@ export const serviceMessages: Record<string, string> = {
   "The task title cannot be empty.": "任務名稱不能為空。",
   "A participant cannot be registered without a verifiable native agent session.": "尚無可核對的原生 agent session，無法登錄任務參與者。",
   "Registered {0} as a participant in this task.": "已登錄同一任務的參與者 {0}。",
+  "{0} does not report a native session to herdr, so it cannot join collaboration. Talk to it directly in its pane.": "{0} 不會向 herdr 回報原生 session，所以無法參與協作派工。請直接在它的 pane 中對話。",
   "Collaboration is enabled. Use handoff to change the planner.": "協作已啟用；請使用交接來更換規劃者。",
   "Selected {0} as the planner.": "已選擇 {0} 作為規劃者。",
   "Delivery of the planner entry is unconfirmed and will not be retried automatically. Copy the collaboration entry to the original pane and run status to verify it.": "規劃者入口傳送結果未確認，不會自動重送；請複製協作入口到原 pane，並執行 status 確認。",

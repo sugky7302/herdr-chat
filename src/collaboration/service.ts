@@ -70,6 +70,21 @@ function addEvent(task: CollaborationTask, type: CollaborationEvent['type'], tex
     ...(typeof text === 'object' ? { localization: text } : {}), ...extra });
 }
 
+/** herdr 會回報原生 session 編號的 agent。其他 agent（例如 DeepSeek 的 dsh）永遠不會有 session 編號。 */
+const SESSION_AGENTS = new Set(['claude', 'codex', 'agy', 'antigravity']);
+
+/**
+ * 沒有 session 編號時的錯誤。
+ * herdr 不替這種 agent 回報 session 時，等待也沒有用，所以改用「不支援協作」的說明。
+ */
+function missingSession(live: LivePane, waiting: LocalizedMessage): never {
+  const agent = live.agent ?? live.display_agent;
+  if (agent && !SESSION_AGENTS.has(agent)) {
+    fail('session_unsupported', systemMessage("{0} does not report a native session to herdr, so it cannot join collaboration. Talk to it directly in its pane.", agent));
+  }
+  return fail('session_unavailable', waiting);
+}
+
 function taskIn(tasks: CollaborationTask[], id: string): CollaborationTask {
   return tasks.find((task) => task.id === id) ?? fail('task_missing', systemMessage("Task not found."));
 }
@@ -172,7 +187,7 @@ export class CollaborationService {
 
   private checkCallerSession(caller: Caller, live: LivePane): void {
     const sessionValue = live.agent_session?.value;
-    if (!sessionValue) fail('session_unavailable', systemMessage("A verifiable native agent session is not available yet. Wait for the agent to be ready."));
+    if (!sessionValue) missingSession(live, systemMessage("A verifiable native agent session is not available yet. Wait for the agent to be ready."));
     if (caller.sessionValue && caller.sessionValue !== sessionValue) fail('session_changed', systemMessage("The CLI entry does not match the current native session."));
   }
 
@@ -195,7 +210,7 @@ export class CollaborationService {
     if (live.agent_status === 'working') fail('agent_busy', systemMessage("This agent is still working on its previous turn."));
     if (live.agent_status === 'blocked') fail('agent_blocked', systemMessage("This agent is waiting for native permission or a menu selection. Handle it in that pane first."));
     if (live.agent_status !== 'idle' && live.agent_status !== 'done') fail('agent_not_ready', systemMessage("Agent readiness has not been confirmed. Native idle or done status is required."));
-    if (!live.agent_session?.value) fail('session_unavailable', systemMessage("A verifiable native agent session is not available yet. Confirm that the agent has finished starting."));
+    if (!live.agent_session?.value) missingSession(live, systemMessage("A verifiable native agent session is not available yet. Confirm that the agent has finished starting."));
   }
 
   async ensureTask(input: EnsureTaskInput): Promise<CollaborationTask> {
@@ -228,7 +243,7 @@ export class CollaborationService {
   async registerParticipant(taskId: string, paneId: string): Promise<CollaborationTask> {
     const before = this.task(taskId);
     const live = await this.pane(paneId, before.tabId);
-    if (!live.agent_session?.value) return fail('session_unavailable', systemMessage("A participant cannot be registered without a verifiable native agent session."));
+    if (!live.agent_session?.value) return missingSession(live, systemMessage("A participant cannot be registered without a verifiable native agent session."));
     return this.mutate((tasks) => {
       const task = taskIn(tasks, taskId);
       if (addParticipant(task, identity(live))) {
