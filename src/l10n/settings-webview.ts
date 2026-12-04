@@ -1,5 +1,18 @@
 /** Extension-owned settings text; agent names, model IDs, and skill content remain unchanged. */
 export const settingsWebviewMessages: Record<string, string> = {
+  "Agent session hooks": "Agent session hooks",
+  "Configure a SessionStart hook in Codex or Claude Code to enable native conversation history and tracked collaboration.": "若要讀取原生對話紀錄並啟用任務協作，請在 Codex 或 Claude Code 設定 SessionStart hook。",
+  "Setup instructions for {0}": "{0} 安裝說明",
+  "Herdr Core connection": "Herdr Core 連線",
+  "Herdr desktop window": "Herdr 桌面視窗",
+  "Core session unverified": "待確認核心工作階段",
+  "Core version": "核心版本",
+  "Core executable": "核心執行檔",
+  "Desktop executable": "桌面執行檔",
+  "Core session": "核心工作階段",
+  "Memory storage": "記憶儲存",
+  "Local storage": "本機儲存",
+  "Local memory needs no additional service. Enable optional Claude-mem integration in VS Code settings.": "本機記憶不需要額外服務。如需使用 Claude-mem，請在 VS Code 設定中啟用選配整合。",
   "Add custom agent": "新增自訂 agent",
   "Add preset": "加入選單",
   "Adding a preset changes your menu. Install the agent CLI using its official setup instructions before starting it.": "加入選項會更新你的選單；啟動前，請依官方安裝說明準備 agent CLI。",

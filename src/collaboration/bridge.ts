@@ -44,6 +44,12 @@ export async function startBridge(directory: string, dispatch: (input: RpcInput)
       if (!input || !commands.has(input.command) || typeof input.taskId !== 'string' || !input.caller || typeof input.caller.paneId !== 'string' || !Number.isSafeInteger(input.caller.generation) || !input.args || typeof input.args !== 'object' || Array.isArray(input.args)) {
         throw Object.assign(new Error(t("The collaboration request is incomplete.")), { code: 'invalid_request' });
       }
+      const { coreId, terminalId, sessionValue } = input.caller;
+      if ((coreId !== undefined || terminalId !== undefined) &&
+          (typeof coreId !== 'string' || !coreId || typeof terminalId !== 'string' || !/^t[0-9a-z]+$/.test(terminalId) ||
+           typeof sessionValue !== 'string' || !sessionValue)) {
+        throw Object.assign(new Error(t("The collaboration request is incomplete.")), { code: 'invalid_request' });
+      }
       reply(200, { ok: true, result: await dispatch(input) });
     } catch (error) {
       reply(400, { ok: false, error: { code: (error as { code?: string }).code ?? 'collaboration_error', message: error instanceof Error ? error.message : String(error) } });

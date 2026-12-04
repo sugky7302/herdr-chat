@@ -2,63 +2,54 @@
 
 English | [繁體中文](README.zh-TW.md)
 
-Chat with coding agents running in [Herdr](https://herdr.dev/tui/docs/) from the VS Code secondary sidebar. Browse your project's worktrees, switch between agent panes, read conversations and terminal output, and manage agent launch settings.
+Chat with coding agents running in [Herdr](https://github.com/herdrdev/herdr-app) from the VS Code secondary sidebar. Browse your project's worktrees, switch between agent panes, read conversations and terminal output, and manage agent launch settings.
 
-Herdr manages the terminal processes, workspaces, tabs, and panes. Herdr Chat provides a VS Code interface to those resources, with additional features for task collaboration and saving selected messages to an existing Claude-mem worker.
+Herdr Core runs terminals. The Herdr desktop app arranges them in spaces, tabs, and panes. Herdr Chat provides a VS Code interface to those resources, with additional features for task collaboration and saving selected messages locally. Claude-mem is an optional integration.
 
 ## Features
 
-- **Agent conversations:** read native transcripts for Claude Code, Codex, and Antigravity CLI when available, with terminal-output fallback for other agents or unavailable transcripts.
+- **Agent conversations:** read verified Claude Code and Codex transcripts when session hooks are configured, with terminal-output fallback for other agents or unavailable transcripts.
 - **Pane controls:** switch agents, inspect terminal output, focus a pane in Herdr, and rename or close tabs and panes.
 - **Message composition:** attach files, drop files, paste images, use `@` file completion, and browse `/` commands and local skills.
 - **Message queues:** queue messages while an agent is working, then edit, remove, or send them immediately.
 - **Agent settings:** customize launch presets, model IDs, effort values, and startup arguments at user or workspace scope.
-- **Herdr integrations:** inspect, install, update, or remove integrations through Herdr's native API.
+- **Agent session hooks:** optionally enable native transcripts and tracked collaboration for Claude Code and Codex.
 - **Local skills:** browse supported local skill directories and open the original `SKILL.md` files.
 - **Display language:** automatically follow VS Code's English or Traditional Chinese display language.
 
-[Task collaboration](#task-collaboration) and [memory saving](#saving-memories-with-claude-mem) are additional workflows. Choosing a planner is only needed when enabling collaboration for a tab.
+[Task collaboration](#task-collaboration) and [memory saving](#saving-memories) are additional workflows. Choosing a planner is only needed when enabling collaboration for a tab.
 
 ## Requirements
 
 | Component | Requirement |
 | --- | --- |
 | VS Code | Version 1.105 or later within the supported VS Code engine range. |
-| Herdr | Installed and running, with its API socket accessible from the VS Code extension host. |
+| Herdr Core | Install `hc` on the machine running the VS Code extension host. Verified with `hc 0.1.22` on macOS. |
+| Herdr desktop app | Use `herdr-app 0.1.18` for spaces, tabs, and pane controls. Terminal access also works while the app is closed. |
 | Project | An open Git repository for the main worktree, workspace, and chat views. Settings can also open without a repository. |
 | Agent CLIs | Install and authenticate the agents you want to use separately. |
 | Collaboration CLI | Node.js 20+ available in the agent's environment when using the extension's collaboration workflow. |
-| Claude-mem | An existing, reachable worker when using memory saving. |
+| Claude-mem (optional) | Only needed when explicitly saving to an external worker. Local memory needs no additional service. |
 
 For development and tests, use **Node.js 24**, the version used to validate this repository. The test command uses `--experimental-strip-types`; Node.js 20 is sufficient for the bundled collaboration CLI, but not for the test suite.
 
 ## Installation
 
-Build a VSIX from this repository:
-
-```sh
-git clone https://github.com/sugky7302/herdr-chat.git
-cd herdr-chat
-npm ci
-npm run build
-npm run package
-```
-
-In VS Code, run **Extensions: Install from VSIX…** and select the generated `herdr-vscode-*.vsix` file. The package filename retains the extension's existing `herdr-vscode` identifier.
+Download the `.vsix` from [GitHub Releases](https://github.com/sugky7302/herdr-chat/releases). In VS Code, run **Extensions: Install from VSIX…** and select the downloaded file. Installing a prebuilt VSIX does not require the development tools listed below. For building from source, see [Development](#development).
 
 Then:
 
-1. Install and start [Herdr](https://herdr.dev/tui/docs/).
+1. Install [Herdr Core](https://github.com/herdrdev/herdr-core). Open the [Herdr desktop app](https://github.com/herdrdev/herdr-app) if you want to arrange or focus desktop panes.
 2. Open your Git repository in VS Code.
 3. Open the **herdr** view in the secondary sidebar.
-4. Select a worktree and its Herdr workspace. If no matching workspace exists, use the view's create-workspace action.
+4. Select a Git worktree. Terminals in a matching space appear under its tabs. Terminals without a space appear by their launch directory.
 5. Select an existing agent pane or add an agent. Complete the agent's own authentication and initial prompts in its terminal.
 
-If the socket is not discovered automatically, set `herdr.socketPath`. Resolution checks that setting, then `HERDR_SOCKET_PATH`, then `~/.config/herdr/herdr.sock`.
+Set `herdr.coreExecutable` or `herdr.appExecutable` if VS Code cannot find `hc` or `herdr-app`. For a custom Core endpoint, use `herdr.coreSession` or `herdr.coreSocketPath`.
 
 ## Working with Herdr
 
-Herdr's [native concepts](https://herdr.dev/tui/docs/concepts/) remain the underlying structure: a workspace contains tabs, and a tab contains terminal panes. A pane can run an agent, a shell, or another process.
+A desktop space contains tabs. A tab contains terminal panes. Core can also run terminals outside the desktop layout.
 
 Herdr Chat associates the selected Git worktree with a Herdr workspace. Its **Chat**, **Collaboration**, and **Memory** views share the currently selected tab; changing the active agent changes the conversation being viewed. The extension's task records group collaboration and memory references by tab.
 
@@ -96,15 +87,11 @@ Disabling a preset removes it from new-agent and automatic-collaborator choices.
 
 **Review bundled presets for your operating system, CLI version, and account.** They include example model lists and a macOS-specific DeepSeek command. Model IDs, effort levels, and custom commands are configurable, and their presence in a menu does not guarantee availability.
 
-The catalog lists **24 native agent kinds checked against Herdr v0.9.5**. It is a versioned reference, not a list of CLIs installed or authenticated on your machine. Adding a preset changes the menu; install the agent software separately using the linked setup instructions.
+The catalog lists known CLI presets and links to their setup instructions. Install and authenticate the CLIs you plan to use.
 
-### Herdr integrations
+### Agent session hooks
 
-Integration actions use Herdr's native `integration.list`, `integration.install`, and `integration.uninstall` APIs. After a change, the extension queries the state again before reporting verified success.
-
-These actions manage Herdr hooks or plugins for session and state integration. **They do not install or uninstall agent CLI software, and they do not download or delete model weights.**
-
-Available actions depend on the connected Herdr version. See the [Herdr integration documentation](https://herdr.dev/tui/docs/integrations/) for each integration's behavior.
+The optional `SessionStart` hook records an exact agent session and transcript path for Herdr Chat. See [session hook setup](docs/repository/herdr-core-migration/SESSION-HOOKS.md) for Codex and Claude Code.
 
 ### Local skills
 
@@ -120,15 +107,15 @@ Codex's `/etc/codex/skills` directory is also scanned. Project discovery uses th
 
 This is a local file inventory. Each agent's runtime decides which skills it loads and uses; the extension does not install, remove, or universally enable skills.
 
-Herdr's own [operating skill](https://herdr.dev/tui/docs/agent-skill/) teaches agents to use the Herdr CLI. To read the version bundled with your installed Herdr binary:
+To display the operating skill bundled with your Core version, run the following command. [Herdr Core agent guide](https://github.com/herdrdev/herdr-core#agents-run-agents)
 
 ```sh
-herdr --skill
+hc --skill
 ```
 
 ### Connection
 
-Inspect the Herdr connection, socket path, collaboration Node.js command, configured Claude-mem URL, and workspace trust state. Use **Open VS Code settings** for the complete configuration editor.
+Inspect the Herdr Core and desktop connections, core session and socket path, collaboration Node.js command, local memory storage, and workspace trust state. The Claude-mem URL appears only when its optional integration is enabled. Use **Open VS Code settings** for the complete configuration editor.
 
 ## Additional workflows
 
@@ -152,9 +139,9 @@ The entry uses the bundled `dist/herdr-collab.cjs` CLI:
 
 Use the **complete entry copied from the UI**, including its connection, task, and generation arguments. The table shows command suffixes, not standalone shell commands. `--timeout` is in milliseconds, from 1 to 180000.
 
-This protocol belongs to Herdr Chat. Native `herdr agent prompt` remains a separate Herdr command. A native `idle` or `done` state does not complete an extension request: the worker must report `completed`, `needs_input`, or `failed`. A timeout or uncertain delivery does not automatically resend work.
+Herdr Chat uses `HC_TERMINAL_ID` and a verified agent session to identify the caller. The worker submits an explicit `completed`, `needs_input`, or `failed` report. Core status describes the current turn. If sending times out, keep the request ID and check its status.
 
-Automatic creation requires an enabled native `kind` preset. Custom shell agents can be started manually; participation in tracked collaboration requires Herdr to recognize the agent and a verifiable native session.
+Automatic creation requires an enabled native `kind` preset. Custom shell agents can be started manually. Tracked collaboration requires a verified agent session. Previous TUI tasks and local memories remain available in history.
 
 See the [collaboration CLI](src/collaboration/cli.ts) and [service](src/collaboration/service.ts) for the full command and lifecycle rules.
 
@@ -166,13 +153,21 @@ The previous planner is paused, existing workers continue their requests, and th
 
 Handoff is user-initiated. Automatic quota-triggered failover and conversion between different agents' native sessions are not implemented.
 
-### Saving memories with Claude-mem
+### Saving memories
 
-With an existing Claude-mem worker configured, choose **Save as memory** on a user or assistant message. Select part of the message first to save an excerpt, then edit the title and content.
+Choose **Save as memory** on a user or assistant message. Select part of the message first to save an excerpt, then edit the title and content. Choose **Save locally** to keep it with the current task. This works without enabling task collaboration or installing Claude-mem.
 
-Herdr Chat sends the text and source metadata to the worker without asking an agent to summarize it. It records a memory reference only after receiving a valid memory ID. Failed saves retain the draft; if delivery times out, check the worker before retrying.
+Local memory uses the existing task history file in VS Code's extension storage directory. It survives extension reloads and keeps its title, content, and original source. The Memory view labels these records **Local memory**. Archived tasks remain read-only.
 
-The Memory view lists references saved through this extension for the current task. It does not browse the entire Claude-mem database. Ordinary chat and task collaboration do not require Claude-mem.
+### Optional Claude-mem integration
+
+To use an existing worker, enable `herdr.claudeMemEnabled` in VS Code's **User** settings. This setting defaults to `false`; an existing worker URL or settings file does not enable it automatically. The extension does not install or start a worker.
+
+After enabling the integration, the memory editor offers a **Save destination** choice. Each new draft still defaults to **Local storage**. Explicitly choose **Claude-mem**, then **Save to Claude-mem**, to send the edited content and source metadata to that worker. The extension does not ask an agent to summarize it.
+
+Only a valid saved memory ID confirms success. Failed saves retain the draft. If external delivery times out, check the worker before retrying. Disabling the integration hides external save controls and prevents new worker requests. Existing external references retain their IDs and saved content. Removing an external reference only removes it from this task; it does not delete the worker's record.
+
+The Memory view lists this task's saved content. It does not browse the entire Claude-mem database or automatically inject memories into agent sessions. Ordinary chat, task collaboration, and local memory do not require Claude-mem.
 
 ### History and execution scope
 
@@ -186,15 +181,19 @@ The Memory view lists references saved through this extension for the current ta
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `herdr.socketPath` | Empty | Override the Herdr API socket path. |
-| `herdr.transcriptLines` | `400` | Number of terminal lines used when a native transcript is unavailable. |
+| `herdr.coreExecutable` | Auto | Path to `hc`. |
+| `herdr.appExecutable` | Auto | Path to `herdr-app`. |
+| `herdr.coreSession` | Auto | Override the default Core session. |
+| `herdr.coreSocketPath` | Auto | Override the Core socket or named pipe endpoint. |
+| `herdr.transcriptLines` | `400` | Terminal history lines to include when exporting a terminal transcript. |
 | `herdr.agentPresets` | Bundled presets | Complete list of launch presets and model/effort options. |
 | `herdr.agentDefaults` | `{}` | Project defaults keyed by preset ID, overriding preset model/effort defaults. |
 | `herdr.collaborationNodePath` | `node` | Node.js 20+ executable used by agents for the collaboration CLI. Reload the window after changing it. |
-| `herdr.claudeMemUrl` | Empty | Override the Claude-mem worker URL. |
+| `herdr.claudeMemEnabled` | `false` | Enable the optional external save destination in User settings. Local storage remains the default. |
+| `herdr.claudeMemUrl` | Empty | Override the worker URL when the optional integration is enabled. |
 | `herdr.claudeMemSettingsPath` | Empty | Override the Claude-mem settings file; defaults to `~/.claude-mem/settings.json`. |
 
-Claude-mem connection discovery reuses the existing worker's settings and environment variables, including `CLAUDE_MEM_WORKER_URL`, `CLAUDE_MEM_WORKER_HOST`, and `CLAUDE_MEM_WORKER_PORT`. The explicit extension URL takes priority. Remote workers require HTTPS, or access through local port forwarding. See the [Claude-mem client](src/memory/claudeMem.ts) for connection and authentication handling.
+Only when explicitly saving to an enabled Claude-mem integration, connection discovery reuses the existing worker's settings and environment variables, including `CLAUDE_MEM_WORKER_URL`, `CLAUDE_MEM_WORKER_HOST`, and `CLAUDE_MEM_WORKER_PORT`. The explicit extension URL takes priority. Remote workers require HTTPS, or access through local port forwarding. See the [Claude-mem client](src/memory/claudeMem.ts) for connection and authentication handling.
 
 ## Display language
 
@@ -229,6 +228,6 @@ Runtime translations live in [src/l10n.ts](src/l10n.ts) and [src/l10n/](src/l10n
 
 - [繁體中文 README](README.zh-TW.md)
 - [Changelog](CHANGELOG.md)
-- [Herdr documentation](https://herdr.dev/tui/docs/)
-- [Herdr agent automation](https://herdr.dev/tui/docs/agent-automation/)
+- [Herdr documentation](https://github.com/herdrdev/herdr-app)
+- [Herdr Core protocol](https://github.com/herdrdev/herdr-core/blob/v0.1.22/schema/README.md)
 - [License file](LICENSE)

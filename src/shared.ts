@@ -3,8 +3,10 @@ import type { CollaborationTask } from './collaboration/types';
 import type { DeepseekStatus } from './deepseekUsage';
 import type { AgentPreset } from './presets';
 import type { SettingsScope, SettingsSnapshot } from './settings/types';
+import type { MemoryId, MemoryProvider } from './memory/types';
 
-export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
+import type { AgentStatus } from './herdr/types';
+export type { AgentStatus } from './herdr/types';
 
 export interface PresetView {
   id: string;
@@ -50,6 +52,7 @@ export interface TabView {
 
 export interface ProjectState {
   connected: boolean;
+  claudeMemEnabled?: boolean;
   error?: string;
   /** VS Code 目前沒有開啟 git 專案時為 null。 */
   repoName: string | null;
@@ -58,6 +61,7 @@ export interface ProjectState {
   /** 目前 worktree 對應的 herdr workspace。尚未建立時為 null。 */
   workspaceId: string | null;
   workspaceLabel: string | null;
+  canCreateDesktopSpace?: boolean;
   tabs: TabView[];
   presets: PresetView[];
 }
@@ -105,6 +109,7 @@ export interface QueuedView {
   id: number;
   text: string;
   attachments: string[];
+  delivery?: 'uncertain' | 'paused';
 }
 
 export interface Transcript {
@@ -129,7 +134,7 @@ export interface Transcript {
 export type ToWebview =
   | { type: 'state'; state: ProjectState }
   | { type: 'collaborationState'; tasks: CollaborationTask[] }
-  | { type: 'taskOperation'; tabId: string; operationId: string; kind: 'memory' | 'handoff' | 'delegate' | 'planner' | 'checkpoint' | 'answer'; error?: string; memoryId?: number; checkpoint?: string }
+  | { type: 'taskOperation'; tabId: string; operationId: string; kind: 'memory' | 'handoff' | 'delegate' | 'planner' | 'checkpoint' | 'answer'; error?: string; memoryId?: MemoryId; checkpoint?: string }
   | { type: 'transcript'; transcript: Transcript }
   | { type: 'navigate'; view: 'history' | 'newAgent' | 'settings' }
   | { type: 'cycleAgent'; delta: 1 | -1 }
@@ -147,11 +152,13 @@ export type FromWebview =
   | { type: 'refresh' }
   | { type: 'openPane'; paneId: string | null }
   | { type: 'openTask'; tabId: string }
-  | { type: 'saveTaskMemory'; tabId: string; operationId: string; title: string; text: string; source?: { paneId: string; messageIndex: number; role: ChatRole; text: string } }
+  | { type: 'saveTaskMemory'; tabId: string; operationId: string; title: string; text: string; provider?: MemoryProvider; source?: { paneId: string; messageIndex: number; role: ChatRole; text: string } }
+  | { type: 'deleteTaskMemory'; tabId: string; operationId: string; memoryId: MemoryId }
   | { type: 'prepareHandoff'; tabId: string; operationId: string }
   | { type: 'requestHandoff'; tabId: string; operationId: string; target: { paneId: string } | { presetId: string }; reason?: string }
   | { type: 'delegateTask'; tabId: string; operationId: string; target: { paneId: string } | { presetId: string }; text: string }
   | { type: 'assignPlanner'; tabId: string; paneId: string; operationId: string }
+  | { type: 'disableCollaboration'; tabId: string; operationId: string }
   | { type: 'copyCollaborationPrompt'; tabId: string }
   | { type: 'answerTaskRequest'; tabId: string; requestId: string; operationId: string; text: string }
   | { type: 'focusTab'; tabId: string }
@@ -194,4 +201,5 @@ export type FromWebview =
   | { type: 'openAgentDocs'; catalogId: string }
   | { type: 'openSkillFile'; skillId: string }
   | { type: 'openVSCodeSettings' }
-  | { type: 'openSettings' };
+  | { type: 'openSettings' }
+  | { type: 'exportConversation'; paneId: string };

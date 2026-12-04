@@ -23,6 +23,7 @@ interface Item { id: number; text: string; attachments: string[]; model?: string
 function setup(entries: [string, Item[]][]) {
   const controller = Object.create(Controller.prototype);
   controller.queues = new Map(entries);
+  controller.delivering = new Map();
   const updates: unknown[] = [];
   controller.pushTranscript = async () => updates.push(structuredClone([...controller.queues]));
   return { controller, updates };

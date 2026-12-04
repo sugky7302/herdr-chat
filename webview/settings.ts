@@ -406,6 +406,14 @@ export class SettingsView {
   private renderIntegrations(): HTMLElement {
     const h = this.host.h;
     const snapshot = this.snapshot!;
+    if (snapshot.diagnostics.runtime) {
+      return h('section', {}, h('h3', {}, t('Agent session hooks')),
+        h('p', { class: 'muted' }, t('Configure a SessionStart hook in Codex or Claude Code to enable native conversation history and tracked collaboration.')),
+        ...snapshot.catalog.filter((agent) => agent.kind === 'codex' || agent.kind === 'claude')
+          .map((agent) => h('button', { class: 'secondary small', type: 'button',
+            onclick: () => this.host.send({ type: 'openAgentDocs', catalogId: agent.id + '-hooks' }),
+          }, t('Setup instructions for {0}', agent.label))));
+    }
     return h('section', {}, h('h3', {}, t('Herdr integrations')),
       h('p', { class: 'muted' }, t('Install or remove Herdr’s hooks for agent state and session restore. These actions do not install the agent CLI or download cloud models.')),
       !snapshot.diagnostics.connected ? h('p', { class: 'settings-note' }, t('Connect to Herdr to manage integrations.')) : null,
@@ -468,8 +476,7 @@ export class SettingsView {
         ...snapshot.skillRoots.map((root) => h('div', { class: 'settings-root' }, h('span', {}, root.agent), h('code', { class: 'settings-path' }, root.path), h('span', { class: 'muted' }, root.exists ? t('Found') : t('Not present'))))),
       h('article', { class: 'settings-card settings-herdr-skill' }, h('h3', {}, t('Herdr operating skill')),
         h('p', {}, t('This skill teaches an agent how to inspect panes, delegate work, and wait using the Herdr CLI. The agent’s own skill system loads it.')),
-        h('p', { class: 'muted' }, t('Print the skill bundled with your Herdr version:')), h('pre', {}, 'herdr --skill'),
-        h('p', { class: 'muted' }, t('Official global installation command (omit -g for this project):')), h('pre', {}, 'npx skills add herdrdev/herdr --skill herdr -g'),
+        h('p', { class: 'muted' }, t('Print the skill bundled with your Herdr version:')), h('pre', {}, 'hc --skill'),
         h('button', { class: 'link', onclick: () => this.host.send({ type: 'openAgentDocs', catalogId: 'herdr-skill' }) }, t('Herdr skill documentation'))));
   }
 
@@ -478,15 +485,23 @@ export class SettingsView {
     const snapshot = this.snapshot!;
     const diagnostics = snapshot.diagnostics;
     const rows: [string, string][] = [
-      [t('Herdr connection'), diagnostics.connected ? t('Connected') : t('Disconnected')],
+      [t(diagnostics.runtime ? 'Herdr Core connection' : 'Herdr connection'), diagnostics.connected ? t('Connected') : t('Disconnected')],
+      ...(diagnostics.runtime ? [
+        [t('Herdr desktop window'), diagnostics.runtime.desktopVerified ? t('Connected') : diagnostics.runtime.desktopConnected ? t('Core session unverified') : t('Disconnected')],
+        [t('Core version'), diagnostics.runtime.coreVersion || t('Status unavailable')],
+        [t('Core executable'), diagnostics.runtime.executable],
+        [t('Desktop executable'), diagnostics.runtime.appExecutable],
+        [t('Core session'), diagnostics.runtime.session || t('Automatic detection')],
+      ] as [string, string][] : []),
       [t('Socket path'), diagnostics.socketPath || t('Automatic detection')],
       [t('Collaboration Node.js'), diagnostics.nodePath],
-      [t('Claude-mem URL'), diagnostics.claudeMemUrl || t('Automatic detection')],
+      [t('Memory storage'), t('Local storage')],
+      ...(diagnostics.claudeMemEnabled ? [[t('Claude-mem URL'), diagnostics.claudeMemUrl || t('Automatic detection')]] as [string, string][] : []),
       [t('Workspace trust'), diagnostics.trusted ? t('Trusted') : t('Restricted')],
     ];
     return h('section', {}, h('h3', {}, t('Connection and advanced settings')),
       h('dl', { class: 'settings-diagnostics' }, ...rows.flatMap(([label, value]) => [h('dt', {}, label), h('dd', {}, value)])),
-      h('p', { class: 'muted' }, t('Configure paths, Claude-mem, transcript limits, and project defaults in VS Code’s settings editor.')),
+      h('p', { class: 'muted' }, t('Local memory needs no additional service. Enable optional Claude-mem integration in VS Code settings.')),
       h('button', { class: 'secondary', onclick: () => this.host.send({ type: 'openVSCodeSettings' }) }, t('Open VS Code settings')));
   }
 }

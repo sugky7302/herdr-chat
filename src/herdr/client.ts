@@ -1,192 +1,315 @@
-import { t } from '../l10n.ts';
-import * as net from 'node:net';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { accessSync, constants, statSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { EventEmitter } from 'node:events';
-import type { Snapshot } from './types';
+import { t } from '../l10n.ts';
 
 export class HerdrError extends Error {
   constructor(
     public readonly code: string,
     message: string,
+    public readonly outcomeUnknown = false,
   ) {
     super(message);
   }
 }
 
-export function resolveSocketPath(configured: string | undefined): string {
-  if (configured && configured.trim()) return configured.replace(/^~(?=$|\/)/, os.homedir());
-  if (process.env.HERDR_SOCKET_PATH) return process.env.HERDR_SOCKET_PATH;
-  return path.join(os.homedir(), '.config', 'herdr', 'herdr.sock');
+export interface HerdrConnectionOptions {
+  executable?: string;
+  session?: string;
+  socket?: string;
 }
 
-let nextId = 1;
+export interface CoreIdentity {
+  core: { id: string };
+  version: string;
+  generation: number;
+  methods: string[];
+}
 
-/**
- * herdr socket API 用戶端。
- * 每個請求使用一條新連線。herdr 每行傳一個 JSON，回應的 id 與請求相同。
- */
-export class HerdrClient {
-  constructor(public socketPath: string) {}
+export interface HerdrNotice {
+  method: string;
+  params?: unknown;
+}
 
-  request<T = any>(method: string, params: object = {}, timeoutMs = 15000): Promise<T> {
-    const id = `vscode:${nextId++}`;
+function homePath(value: string): string {
+  return value.replace(/^~(?=$|[\\/])/, os.homedir());
+}
+
+export function resolveExecutable(configured: string | undefined, name: string): string {
+  const executable = configured?.trim();
+  if (executable) return homePath(executable);
+  const filename = process.platform === 'win32' ? name + '.exe' : name;
+  const locations = [
+    ...(process.env.PATH ?? '').split(path.delimiter).filter((directory) => path.isAbsolute(directory)),
+    path.join(os.homedir(), '.local', 'bin'),
+  ];
+  for (const directory of locations) {
+    const candidate = path.join(directory, filename);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return filename;
+}
+
+const READY_TIMEOUT_MS = 20_000;
+const HEARTBEAT_TIMEOUT_MS = 45_000;
+const MAX_LINE_CHARS = 32 * 1024 * 1024;
+
+type RpcMessage = {
+  jsonrpc?: unknown;
+  id?: unknown;
+  result?: unknown;
+  error?: { data?: { kind?: unknown }; code?: unknown; message?: unknown };
+  method?: unknown;
+  params?: unknown;
+};
+
+interface PendingCall {
+  reject: (error: HerdrError) => void;
+  complete: (message: RpcMessage) => void;
+}
+
+/** One plain JSON-RPC stream. The command stream and subscription stream have separate lifetimes. */
+// https://github.com/herdrdev/herdr-core/blob/v0.1.22/schema/README.md#connecting
+class RpcConnection {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly pending = new Map<number, PendingCall>();
+  private nextId = 1;
+  private buffer = '';
+  private stderr = '';
+  private started = false;
+  private failure?: string;
+  private handshake?: Promise<CoreIdentity>;
+  onNotice?: (notice: HerdrNotice) => void;
+
+  constructor(options: Readonly<HerdrConnectionOptions>, private readonly onClose: () => void) {
+    const executable = resolveExecutable(options.executable, 'hc');
+    const args = options.session ? ['connect', '--session', options.session] : ['connect'];
+    const env = options.socket ? { ...process.env, HC_SOCKET: homePath(options.socket) } : process.env;
+    this.child = spawn(executable, args, { env, windowsHide: true });
+    this.child.once('spawn', () => { this.started = true; });
+    this.child.once('error', (error) => this.close(error.message));
+    this.child.once('close', () => this.close(this.stderr.trim() || undefined));
+    this.child.stdin.on('error', (error) => this.close(error.message));
+    this.child.stdout.setEncoding('utf8');
+    this.child.stdout.on('data', (chunk: string) => this.receive(chunk));
+    this.child.stderr.setEncoding('utf8');
+    this.child.stderr.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-2048); });
+  }
+
+  identify(): Promise<CoreIdentity> {
+    this.handshake ??= this.call<CoreIdentity>('hello', { generation: 1 }, READY_TIMEOUT_MS).then((value) => {
+      if (value?.generation !== 1 || typeof value.core?.id !== 'string' || !value.core.id ||
+          typeof value.version !== 'string' || !Array.isArray(value.methods) ||
+          value.methods.some((method) => typeof method !== 'string')) {
+        throw new HerdrError('protocol', t('herdr error'));
+      }
+      return value;
+    });
+    return this.handshake;
+  }
+
+  call<T>(method: string, params: object, timeoutMs: number): Promise<T> {
+    if (this.failure !== undefined) {
+      return Promise.reject(new HerdrError('connection', t("Could not connect to herdr: {0}", this.failure)));
+    }
+    const id = this.nextId++;
+    const line = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
     return new Promise<T>((resolve, reject) => {
-      const socket = net.createConnection(this.socketPath);
-      let buffer = '';
-      let settled = false;
-      const finish = (err: Error | null, value?: T) => {
-        if (settled) return;
-        settled = true;
+      const done = () => {
         clearTimeout(timer);
-        socket.destroy();
-        if (err) reject(err);
-        else resolve(value as T);
+        this.pending.delete(id);
       };
+      const fail = (error: HerdrError) => { done(); reject(error); };
       const timer = setTimeout(
-        () => finish(new HerdrError('timeout', t("herdr {0} timed out ({1} ms)", method, timeoutMs))),
+        () => fail(new HerdrError('timeout', t("herdr {0} timed out ({1} ms)", method, timeoutMs), this.started)),
         timeoutMs,
       );
-      socket.setEncoding('utf8');
-      socket.on('connect', () => socket.write(JSON.stringify({ id, method, params }) + '\n'));
-      socket.on('data', (chunk: string) => {
-        buffer += chunk;
-        let index: number;
-        while ((index = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, index).trim();
-          buffer = buffer.slice(index + 1);
-          if (!line) continue;
-          let message: any;
-          try {
-            message = JSON.parse(line);
-          } catch {
-            continue;
+      this.pending.set(id, {
+        reject: fail,
+        complete: (message) => {
+          done();
+          const error = message.error;
+          if (error) {
+            const code = typeof error.data?.kind === 'string' ? error.data.kind : 'error';
+            const detail = typeof error.message === 'string' ? error.message : t('herdr error');
+            reject(new HerdrError(code, detail));
+          } else if (Object.hasOwn(message, 'result')) {
+            resolve(message.result as T);
+          } else {
+            reject(new HerdrError('protocol', t('herdr error'), this.started));
           }
-          if (message.id !== id) continue;
-          if (message.error) finish(new HerdrError(message.error.code ?? 'error', message.error.message ?? t("herdr error")));
-          else finish(null, message.result as T);
-        }
+        },
       });
-      socket.on('error', (err) => finish(new HerdrError('connection', t("Could not connect to herdr: {0}", err.message))));
-      socket.on('close', () => finish(new HerdrError('connection', t("herdr closed the connection before responding to {0}", method))));
+      this.child.stdin.write(line);
     });
   }
 
-  async snapshot(): Promise<Snapshot> {
-    const result = await this.request<{ snapshot: Snapshot }>('session.snapshot');
-    return result.snapshot;
+  close(detail?: string): void {
+    if (this.failure !== undefined) return;
+    this.failure = detail ?? t('herdr error');
+    this.child.stdin.destroy();
+    this.child.kill();
+    const message = t("Could not connect to herdr: {0}", this.failure);
+    for (const call of this.pending.values()) {
+      call.reject(new HerdrError('connection', message, this.started));
+    }
+    this.onClose();
+  }
+
+  private receive(chunk: string): void {
+    if (this.failure !== undefined) return;
+    this.buffer += chunk;
+    let end = this.buffer.indexOf('\n');
+    while (end >= 0 && this.failure === undefined) {
+      if (end > MAX_LINE_CHARS) { this.close(); return; }
+      const line = this.buffer.slice(0, end).trim();
+      this.buffer = this.buffer.slice(end + 1);
+      if (line) this.receiveLine(line);
+      end = this.buffer.indexOf('\n');
+    }
+    if (this.buffer.length > MAX_LINE_CHARS) this.close();
+  }
+
+  private receiveLine(line: string): void {
+    let message: RpcMessage;
+    try {
+      message = JSON.parse(line) as RpcMessage;
+    } catch {
+      this.close();
+      return;
+    }
+    if (message?.jsonrpc !== '2.0') {
+      this.close(typeof message?.error?.message === 'string' ? message.error.message : undefined);
+      return;
+    }
+    if (typeof message.id === 'number') {
+      this.pending.get(message.id)?.complete(message);
+    } else if (typeof message.method === 'string') {
+      this.onNotice?.({ method: message.method, params: message.params });
+    }
   }
 }
 
-const GLOBAL_EVENTS = [
-  'workspace.created',
-  'workspace.updated',
-  'workspace.renamed',
-  'workspace.closed',
-  'worktree.created',
-  'worktree.opened',
-  'worktree.removed',
-  'tab.created',
-  'tab.closed',
-  'tab.renamed',
-  'tab.moved',
-  'pane.created',
-  'pane.closed',
-  'pane.updated',
-  'pane.moved',
-  'pane.exited',
-  'pane.agent_detected',
-];
-
-/**
- * 訂閱 herdr 事件。任何事件都會觸發 'change'。
- * agent 狀態事件需要指定 pane，所以 pane 清單改變時會重新訂閱。
- * 連線中斷時會自動重新連線。
- */
-export class HerdrEvents extends EventEmitter {
-  private socket: net.Socket | undefined;
-  private panes: string[] = [];
-  private retryTimer: NodeJS.Timeout | undefined;
-  private retryDelay = 1000;
+export class HerdrClient {
+  private connection?: RpcConnection;
+  private readonly subscriptions = new Set<{ dispose(): void }>();
   private disposed = false;
-  private immediate = false;
 
-  constructor(private readonly client: HerdrClient) {
-    super();
+  constructor(public readonly options: Readonly<HerdrConnectionOptions> = {}) {}
+
+  async identify(): Promise<CoreIdentity> {
+    return this.getIdentity(this.commandConnection());
   }
 
-  start(): void {
-    this.connect();
+  async request<T = unknown>(
+    method: string,
+    params: object = {},
+    timeoutMs = 15_000,
+    expectedCoreId?: string,
+  ): Promise<T> {
+    const connection = this.commandConnection();
+    const identity = await this.getIdentity(connection);
+    if (expectedCoreId !== undefined && identity.core.id !== expectedCoreId) {
+      throw new HerdrError('core_changed', t('herdr error'));
+    }
+    return connection.call<T>(method, params, timeoutMs);
   }
 
-  watchPanes(paneIds: string[]): void {
-    const next = [...new Set(paneIds)].sort();
-    if (next.join(',') === this.panes.join(',')) return;
-    this.panes = next;
-    this.reconnectNow();
-  }
+  events(onChange: (notice?: HerdrNotice) => void): { dispose(): void } {
+    let current: RpcConnection | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let delay = 1_000;
+    let stopped = this.disposed;
 
-  reconnectNow(): void {
-    this.immediate = true;
-    this.socket?.destroy();
+    const reconnect = () => {
+      clearTimeout(watchdog);
+      current = undefined;
+      if (stopped) return;
+      retry = setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 15_000);
+      onChange();
+    };
+
+    const connect = () => {
+      let connection: RpcConnection;
+      try {
+        connection = new RpcConnection(this.options, reconnect);
+      } catch {
+        reconnect();
+        return;
+      }
+      current = connection;
+      const armWatchdog = () => {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => connection.close(), HEARTBEAT_TIMEOUT_MS);
+      };
+      const queued: HerdrNotice[] = [];
+      let subscribed = false;
+      connection.onNotice = (notice) => {
+        armWatchdog();
+        if (notice.method !== 'event' && notice.method !== 'missed') return;
+        if (subscribed) onChange(notice);
+        else if (queued.length < 4096) queued.push(notice);
+        else connection.close();
+      };
+      void connection.identify().then(async (identity) => {
+        const snapshot = await connection.call<object>('events.subscribe', {}, READY_TIMEOUT_MS);
+        if (current !== connection || stopped) return;
+        subscribed = true;
+        delay = 1_000;
+        armWatchdog();
+        onChange({ method: 'snapshot', params: { ...snapshot, coreId: identity.core.id } });
+        for (const notice of queued) {
+          if (current !== connection || stopped) break;
+          onChange(notice);
+        }
+        queued.length = 0;
+      }).catch(() => connection.close());
+    };
+
+    const subscription = {
+      dispose: () => {
+        stopped = true;
+        clearTimeout(retry);
+        clearTimeout(watchdog);
+        current?.close();
+        this.subscriptions.delete(subscription);
+      },
+    };
+    if (!stopped) {
+      this.subscriptions.add(subscription);
+      connect();
+    }
+    return subscription;
   }
 
   dispose(): void {
     this.disposed = true;
-    clearTimeout(this.retryTimer);
-    this.socket?.destroy();
-    this.removeAllListeners();
+    this.connection?.close();
+    for (const subscription of this.subscriptions) subscription.dispose();
   }
 
-  private connect(): void {
-    if (this.disposed) return;
-    const socket = net.createConnection(this.client.socketPath);
-    this.socket = socket;
-    let buffer = '';
-    socket.setEncoding('utf8');
-    socket.on('connect', () => {
-      const subscriptions = [
-        ...GLOBAL_EVENTS.map((type) => ({ type })),
-        ...this.panes.map((pane_id) => ({ type: 'pane.agent_status_changed', pane_id })),
-      ];
-      socket.write(JSON.stringify({ id: 'vscode:events', method: 'events.subscribe', params: { subscriptions } }) + '\n');
-    });
-    socket.on('data', (chunk: string) => {
-      buffer += chunk;
-      let index: number;
-      while ((index = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, index).trim();
-        buffer = buffer.slice(index + 1);
-        if (!line) continue;
-        let message: any;
-        try {
-          message = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (message.id === 'vscode:events') {
-          if (message.error) {
-            // 常見原因：訂閱的 pane 剛好被關閉。移除 pane 訂閱後重連，下一次更新會重新指定 pane。
-            this.emit('subscribeFailed', new HerdrError(message.error.code, message.error.message));
-            this.panes = [];
-            socket.destroy();
-          } else {
-            this.retryDelay = 1000;
-            this.emit('connected');
-          }
-          continue;
-        }
-        this.emit('change', message);
-      }
-    });
-    socket.on('error', () => undefined);
-    socket.on('close', () => {
-      if (this.socket !== socket || this.disposed) return;
-      this.emit('disconnected');
-      const delay = this.immediate ? 50 : this.retryDelay;
-      this.immediate = false;
-      this.retryTimer = setTimeout(() => this.connect(), delay);
-      if (delay !== 50) this.retryDelay = Math.min(this.retryDelay * 2, 15000);
-    });
+  private commandConnection(): RpcConnection {
+    if (this.disposed) throw new HerdrError('connection', t('herdr error'));
+    this.connection ??= new RpcConnection(this.options, () => { this.connection = undefined; });
+    return this.connection;
+  }
+
+  private async getIdentity(connection: RpcConnection): Promise<CoreIdentity> {
+    try {
+      return await connection.identify();
+    } catch (error) {
+      connection.close();
+      if (error instanceof HerdrError) throw new HerdrError(error.code, error.message);
+      throw error;
+    }
   }
 }

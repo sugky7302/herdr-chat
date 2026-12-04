@@ -30,12 +30,14 @@ async function fixture(t: TestContext, sessionIds = ['session-nine']) {
     } }],
   });
   const { TranscriptSource } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
-  const calls: { method: string; params: any }[] = [];
-  const source = new TranscriptSource({ request: async (method: string, params: any) => {
-    calls.push({ method, params });
-    assert.equal(method, 'pane.read');
-    return { read: { text: `terminal:${params.pane_id}` } };
-  } }, () => 30);
+  const calls: { paneId: string; lines: number }[] = [];
+  const source = new TranscriptSource({
+    readScreen: async (paneId: string, lines: number) => {
+      calls.push({ paneId, lines });
+      return `terminal:${paneId}`;
+    },
+    foregroundPid: async () => undefined,
+  }, () => 30);
   const pane = (id: string, sessionId?: string) => ({
     pane_id: id, tab_id: 'wE:t1', workspace_id: 'wE', focused: false, agent: 'codex',
     cwd: '/same-checkout', foreground_cwd: '/same-checkout',
@@ -100,4 +102,18 @@ test('明確 session 檔案路徑仍可顯示原生對話', async (t) => {
   const result = await f.source.read(pane);
   assert.equal(result.source, 'codex');
   assert.equal(result.messages[0].text, 'native:session-nine');
+});
+
+test('只有明確要求歷史時才讀取終端機捲動紀錄', async (t) => {
+  const f = await fixture(t);
+  const pane = f.pane('wE:p2');
+  await f.source.read(pane);
+  await f.source.read(pane, true);
+  assert.deepEqual(f.calls, [{ paneId: 'wE:p2', lines: 0 }, { paneId: 'wE:p2', lines: 30 }]);
+});
+
+test('檔名後綴相符時仍要核對 Codex session ID', async (t) => {
+  const f = await fixture(t, ['wrong-session-a']);
+  const result = await f.source.read(f.pane('wE:p2', 'session-a'));
+  assert.equal(result.source, 'terminal');
 });

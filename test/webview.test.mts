@@ -1,5 +1,7 @@
+import { parsePrompt } from '../src/codexMenu.ts';
+import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
-import { Window, type HTMLButtonElement as DOMButton, type HTMLDetailsElement as DOMDetails, type HTMLElement as DOMElement, type HTMLTextAreaElement as DOMTextArea } from 'happy-dom';
+import { Window, type HTMLButtonElement as DOMButton, type HTMLDetailsElement as DOMDetails, type HTMLElement as DOMElement, type HTMLInputElement as DOMInput, type HTMLTextAreaElement as DOMTextArea } from 'happy-dom';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -118,6 +120,29 @@ test('沒有可讀紀錄時仍可送出訊息，終端機回顯不會移除待�
     f.transcript.messages = [{ role: 'user', text: '開始新的工作' }]; f.updateTranscript();
     assert.equal(f.messages().querySelectorAll('.turn.user').length, 1);
     assert.equal(f.messages().querySelector('.turn.user.pending'), null);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('分頁式 Allow 顯示目前選項與操作說明，點擊後才送出選擇', async () => {
+  const f = fixture();
+  try {
+    const screen = readFileSync(new URL('./fixtures-paged-allow-screen.txt', import.meta.url), 'utf8');
+    const prompt = parsePrompt(screen);
+    f.state.tabs[0].agents[0].status = 'idle'; f.updateState();
+    f.transcript.screen = screen;
+    f.transcript.dialog = prompt.options;
+    f.transcript.dialogTitle = prompt.title;
+    f.transcript.dialogQuestion = prompt.question;
+    f.updateTranscript();
+    const options = f.document.querySelectorAll<DOMButton>('.dialog-options > .option');
+    assert.equal(options.length, 1, '只顯示目前可見的選項');
+    assert.equal(options[0].querySelector('.option-text')!.textContent, 'Allow');
+    assert.equal(options[0].querySelector('.option-desc')!.textContent, 'Run the tool and continue');
+    assert.equal(f.document.querySelector('.dialog-question')!.textContent, 'Allow the mcp-search MCP server to run tool');
+    assert.equal(f.document.querySelector('.dialog-card details')!.hasAttribute('open'), false);
+    assert.equal(f.sent.filter((message) => message.type === 'chooseOption').length, 0);
+    options[0].click();
+    assert.deepEqual(structuredClone(f.sent.find((message) => message.type === 'chooseOption')), { type: 'chooseOption', paneId: f.paneId, number: 1 });
   } finally { await f.window.happyDOM.close(); }
 });
 
@@ -745,6 +770,8 @@ test('English display language localizes navigation, accessibility and memory co
     f.button('Save as memory').click();
     assert.equal(f.document.querySelector('#task-memory-title')!.getAttribute('aria-label'), 'Memory title');
     assert.equal(f.document.querySelector<DOMTextArea>('#task-memory-text')!.value, original);
+    f.state.claudeMemEnabled = true; f.updateState();
+    f.click('#task-memory-claude-mem');
     f.button('Save to Claude-mem').click();
     const saved = f.sent.filter((message) => message.type === 'saveTaskMemory').at(-1);
     assert.equal(saved.text, original);
@@ -849,6 +876,8 @@ test('使用者與助理訊息都能保存記憶，並保留正確的原始訊�
     ]; f.updateTranscript();
     for (const [selector, index] of [['.turn.user', 0], ['.turn.assistant', 2]] as const) {
       f.click(`${selector} .save-message-memory`);
+      f.state.claudeMemEnabled = true; f.updateState();
+      f.click('#task-memory-claude-mem');
       f.button('Save to Claude-mem').click();
       const saved = f.sent.filter((message) => message.type === 'saveTaskMemory').at(-1);
       assert.equal(saved.source.messageIndex, index);
@@ -1048,6 +1077,72 @@ test('思考中秒數每秒自動遞增更新，不需切換頁面', async () =>
   } finally { await f.window.happyDOM.close(); }
 });
 
+test('點擊 / 按鈕開啟 Claude 樣式動作選單：包含篩選框、Context、Model 滑桿與 Toggle 開關', async () => {
+  const f = fixture('en-US');
+  try {
+    f.state.presets = [{
+      id: 'claude',
+      label: 'Claude',
+      models: ['claude-sonnet-5-5', 'claude-opus-5-5'],
+      efforts: ['low', 'medium', 'high', 'max'],
+      defaultModel: 'claude-sonnet-5-5',
+      defaultEffort: 'medium',
+      canSwitchModel: true,
+      canSwitchEffort: true,
+    }];
+    f.state.tabs[0].agents[0].presetId = 'claude';
+    f.transcript.model = 'claude-sonnet-5-5';
+    f.transcript.effort = 'medium';
+    f.updateState();
+    f.updateTranscript();
+
+    const slashButton = f.document.querySelector<DOMButton>('button[aria-label="Commands"]')!;
+    slashButton.click();
+
+    const popup = f.document.querySelector<DOMElement>('.completion.action-menu-popup')!;
+    assert.ok(popup && !popup.hidden, '開啟 Claude 樣式動作選單');
+    const filter = popup.querySelector<DOMElement>('.action-filter-input')!;
+    assert.equal(filter.getAttribute('placeholder'), 'Filter actions…');
+
+    const headers = Array.from(popup.querySelectorAll('.action-section-header')).map((el) => el.textContent);
+    assert.deepEqual(headers, ['Context', 'Model', 'Customize', 'Settings']);
+
+    const labels = Array.from(popup.querySelectorAll('.action-command-label')).map((el) => el.textContent);
+    assert.ok(labels.includes('Attach file…'));
+    assert.ok(labels.includes('Mention file from this project…'));
+    assert.ok(labels.includes('Clear conversation'));
+    assert.ok(labels.includes('Rewind'));
+    assert.ok(labels.includes('Export conversation'));
+    assert.ok(labels.includes('Switch model…'));
+    assert.ok(labels.some((text) => text?.includes('Effort(Medium)')));
+    assert.ok(labels.includes('Switch models when a message is flagged'));
+
+    const slider = popup.querySelector<DOMButton>('.effort-slider')!;
+    assert.ok(slider, '顯示多段式 Effort 滑桿');
+    slider.click();
+    assert.ok(
+      Array.from(popup.querySelectorAll('.action-command-label')).some((el) => el.textContent?.includes('Effort(High)')),
+      '點擊 Effort 滑桿切換至下一段 High',
+    );
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('已啟用協作時可點擊「取消協作」停用規劃者並解除唯讀鎖定', async () => {
+  const f = collaborationFixture();
+  try {
+    assert.match(f.document.querySelector('.task-planner-label')!.textContent!, /規劃者：Claude/);
+    f.click('.task-disable-collaboration');
+    const msg = f.sent.filter((item) => item.type === 'disableCollaboration').at(-1);
+    assert.ok(msg, '送出 disableCollaboration 訊息');
+    f.task.enabled = false;
+    f.task.status = 'active';
+    delete f.task.plannerDelivery;
+    f.emitTasks();
+    f.emit({ type: 'taskOperation', tabId: f.task.tabId, operationId: msg.operationId, kind: 'planner' });
+    assert.match(f.document.querySelector('.task-planner-label')!.textContent!, /尚未啟用協作規劃/);
+  } finally { await f.window.happyDOM.close(); }
+});
+
 test('輸入框有還沒送出的訊息時，tab 與 agent 清單顯示編輯圖示', async () => {
   const f = collaborationFixture();
   try {
@@ -1062,5 +1157,142 @@ test('輸入框有還沒送出的訊息時，tab 與 agent 清單顯示編輯圖
     f.input().value = ''; f.input().dispatchEvent(new f.window.Event('input'));
     f.click('[data-task-page="chat"]');
     assert.equal(f.document.querySelector('[data-agent-pane="wE:p1"] .draft-mark'), null, '清空後圖示消失');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('記憶以全寬卡片顯示，並可點擊垃圾桶按鈕刪除', async () => {
+  const f = collaborationFixture();
+  try {
+    f.click('.task-page-button');
+    f.click('[data-task-page="memory"]');
+    const list = f.document.querySelector('.task-memory-list')!;
+    assert.ok(list, '記憶清單以卡片容器渲染');
+    const card = list.querySelector('.task-memory-reference')!;
+    assert.ok(card.querySelector('.task-memory-heading'));
+    assert.ok(card.querySelector('.task-memory-meta'));
+    const delBtn = card.querySelector<DOMButton>('.task-delete-memory')!;
+    assert.ok(delBtn, '記憶卡片右上角有刪除按鈕');
+    delBtn.click();
+    const sentDel = f.sent.filter((item) => item.type === 'deleteTaskMemory').at(-1);
+    assert.ok(sentDel);
+    assert.equal(sentDel.memoryId, 42);
+    f.task.memoryReferences = [];
+    f.emitTasks();
+    assert.equal(f.document.querySelectorAll('.task-memory-reference').length, 0);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('未啟用外部整合時可保存本機記憶，失敗保留草稿，成功後以完整 ID 刪除', async () => {
+  for (const language of ['zh-TW', 'en']) {
+    const f = collaborationFixture(language);
+    try {
+      f.task.enabled = false; f.emitTasks();
+      f.click('.save-message-memory');
+      assert.equal(f.document.querySelector('.task-memory-destination'), null);
+      assert.doesNotMatch(f.document.querySelector('.task-memory-editor')!.textContent, /Claude-mem/);
+      assert.equal(f.document.querySelector('.task-save-memory')!.textContent, language === 'en' ? 'Save locally' : '保存至本機');
+      f.edit('#task-memory-text', '保留 {0} 與 /repo/原文');
+      f.click('.task-save-memory');
+      const request = f.sent.filter((message) => message.type === 'saveTaskMemory').at(-1);
+      assert.equal(request.provider, 'local');
+      assert.equal(request.text, '保留 {0} 與 /repo/原文');
+      f.emit({ type: 'taskOperation', kind: 'memory', tabId: f.task.tabId, operationId: request.operationId, error: 'Disk is full' });
+      assert.equal(f.document.querySelector<DOMTextArea>('#task-memory-text')!.value, request.text);
+      f.click('.task-save-memory');
+      const retry = f.sent.filter((message) => message.type === 'saveTaskMemory').at(-1);
+      const id = 'local:9cbfb4ce-659c-4230-aafb-944b20563b80';
+      f.emit({ type: 'taskOperation', kind: 'memory', tabId: f.task.tabId, operationId: retry.operationId, memoryId: id });
+      assert.equal(f.document.querySelector('.task-memory-editor'), null);
+      assert.equal(f.document.querySelector('.task-feedback')!.textContent, language === 'en' ? 'Saved locally' : '已保存至本機');
+      f.task.memoryReferences.push({ id, provider: 'local', title: '本機內容', text: request.text, savedAt: '2026-11-26T00:00:00Z' });
+      f.emitTasks(); f.click('[data-task-page="memory"]');
+      const local = f.document.querySelector(`[data-memory-id="${id}"]`)!;
+      assert.equal(local.querySelector('.task-memory-id')!.textContent, language === 'en' ? 'Local memory' : '本機記憶');
+      assert.match(f.document.querySelector('[data-memory-id="42"]')!.textContent, /Claude-mem #42/);
+      (local.querySelector('.task-delete-memory') as DOMButton).click();
+      const removal = f.sent.filter((message) => message.type === 'deleteTaskMemory').at(-1);
+      assert.equal(removal.memoryId, id);
+      f.emit({ type: 'taskOperation', kind: 'memory', tabId: f.task.tabId, operationId: removal.operationId, error: 'Disk is full' });
+      assert.equal(f.document.querySelector('.task-feedback')!.textContent, 'Disk is full');
+      assert.ok(f.document.querySelector(`[data-memory-id="${id}"]`), '刪除失敗保留紀錄');
+    } finally { await f.window.happyDOM.close(); }
+  }
+});
+
+test('啟用外部整合後仍預設本機，只有明確選擇目的地才送出外部保存', async () => {
+  const f = collaborationFixture('en');
+  try {
+    f.state.claudeMemEnabled = true; f.updateState();
+    f.click('.save-message-memory');
+    const local = f.document.querySelector<DOMInput>('#task-memory-local')!;
+    const external = f.document.querySelector<DOMInput>('#task-memory-claude-mem')!;
+    assert.ok(local.checked);
+    assert.equal(external.checked, false);
+    assert.ok(f.document.querySelector('label[for="task-memory-claude-mem"]'));
+    assert.equal(f.document.querySelector('fieldset legend')!.textContent, 'Save destination');
+    f.edit('#task-memory-text', 'Explicit external content');
+    f.click('#task-memory-claude-mem');
+    assert.equal(f.sent.filter((message) => message.type === 'saveTaskMemory').length, 0, '選擇目的地不可自動保存');
+    f.updateState();
+    assert.equal(f.document.querySelector<DOMInput>('#task-memory-claude-mem')!.checked, true);
+    assert.equal(f.document.querySelector<DOMTextArea>('#task-memory-text')!.value, 'Explicit external content');
+    f.button('Save to Claude-mem').click();
+    const request = f.sent.filter((message) => message.type === 'saveTaskMemory').at(-1);
+    assert.equal(request.provider, 'claude-mem');
+    f.emit({ type: 'taskOperation', kind: 'memory', tabId: f.task.tabId, operationId: request.operationId, error: 'Worker unavailable' });
+    assert.equal(f.document.querySelector<DOMTextArea>('#task-memory-text')!.value, request.text);
+    f.state.claudeMemEnabled = false; f.updateState();
+    assert.equal(f.document.querySelector('.task-memory-destination'), null);
+    assert.equal(f.document.querySelector('.task-save-memory')!.textContent, 'Save locally');
+    f.click('.task-save-memory');
+    assert.equal(f.sent.filter((message) => message.type === 'saveTaskMemory').at(-1).provider, 'local');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('本機與舊外部記憶在封存歷史中保留內容且不可刪除', async () => {
+  const f = collaborationFixture();
+  try {
+    f.task.status = 'archived';
+    f.task.memoryReferences.push({ id: 'local:9cbfb4ce-659c-4230-aafb-944b20563b80', provider: 'local', title: '本機歷史', text: '保留內容', savedAt: '2026-11-26T00:00:00Z' });
+    f.emitTasks(); f.click('[data-task-page="memory"]');
+    assert.equal(f.document.querySelectorAll('.task-memory-reference').length, 2);
+    assert.match(f.document.querySelector('.task-memory-list')!.textContent, /本機歷史/);
+    assert.match(f.document.querySelector('.task-memory-list')!.textContent, /Claude-mem #42/);
+    assert.equal(f.document.querySelector('.task-delete-memory'), null);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('Agent 回覆的 Markdown table 渲染為 HTML 表格並支援對齊與行內格式', async () => {
+  const f = fixture();
+  try {
+    f.state.tabs[0].agents[0].status = 'idle';
+    f.updateState();
+    f.transcript.messages = [
+      {
+        role: 'assistant',
+        text: [
+          '以下是比較結果：',
+          '',
+          '| 功能 | 狀態 | 數量 |',
+          '| :--- | :---: | ---: |',
+          '| **表格渲染** | `完成` | 10 |',
+          '| 跳脫 \\| 字元 | `a|b` | 20 |',
+        ].join('\n'),
+      },
+    ];
+    f.updateTranscript();
+    const table = f.messages().querySelector('.markdown .table-wrap table')!;
+    assert.ok(table, '渲染出 <table> 元素');
+    const ths = Array.from(table.querySelectorAll('thead th'));
+    assert.deepEqual(ths.map((th) => th.textContent), ['功能', '狀態', '數量']);
+    assert.equal(ths[0].getAttribute('style'), 'text-align:left');
+    assert.equal(ths[1].getAttribute('style'), 'text-align:center');
+    assert.equal(ths[2].getAttribute('style'), 'text-align:right');
+    const tds = Array.from(table.querySelectorAll('tbody td'));
+    assert.equal(tds.length, 6);
+    assert.ok(tds[0].querySelector('strong'), '支援儲存格內粗體');
+    assert.equal(tds[1].querySelector('code')?.textContent, '完成');
+    assert.equal(tds[3].textContent, '跳脫 | 字元');
+    assert.equal(tds[4].querySelector('code')?.textContent, 'a|b', '行內程式碼中的 | 不會切斷儲存格');
   } finally { await f.window.happyDOM.close(); }
 });

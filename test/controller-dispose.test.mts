@@ -23,6 +23,7 @@ test('Controller.dispose 停止更新，並等待協作清理完成；重複呼�
   let finish!: () => void;
   const collaborationClosed = new Promise<void>((resolve) => { finish = resolve; });
   controller.events = { dispose() { calls.push('events'); } };
+  controller.client = { dispose() { calls.push('client'); } };
   controller.collaboration = { dispose() { calls.push('collaboration'); return collaborationClosed; } };
   controller.disposables = [{ dispose() { calls.push('subscription'); } }];
   controller.refreshTimer = setTimeout(() => calls.push('refresh'), 0);
@@ -39,10 +40,10 @@ test('Controller.dispose 停止更新，並等待協作清理完成；重複呼�
   void shutdown.then(() => { closed = true; });
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(closed, false);
-  assert.deepEqual(calls, ['events', 'collaboration', 'subscription']);
+  assert.deepEqual(calls, ['events', 'client', 'collaboration', 'subscription']);
   finish();
   await shutdown;
   assert.equal(closed, true);
   assert.equal(controller.dispose(), shutdown);
-  assert.deepEqual(calls, ['events', 'collaboration', 'subscription']);
+  assert.deepEqual(calls, ['events', 'client', 'collaboration', 'subscription']);
 });

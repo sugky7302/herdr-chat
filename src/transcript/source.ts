@@ -2,10 +2,9 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
-import type { HerdrClient } from '../herdr/client';
 import type { PaneInfo } from '../herdr/types';
 import type { Transcript } from '../shared';
-import { claudeProjectDirName, dshWorkspaceDirName, parseAgy, parseClaude, parseCodex, parseDsh, type ParsedTranscript } from './parse';
+import { claudeProjectDirName, parseAgy, parseClaude, parseCodex, parseDsh, type ParsedTranscript } from './parse';
 import { readStatus } from '../claudeUsage';
 
 interface CacheEntry {
@@ -15,20 +14,24 @@ interface CacheEntry {
   parsed: ParsedTranscript;
 }
 
+interface TranscriptTerminal {
+  readScreen(paneId: string, lines?: number): Promise<string>;
+  foregroundPid(paneId: string): Promise<number | undefined>;
+}
+
 /**
  * 依照 pane 的 agent 種類讀取對話紀錄。
  * Claude 與 Codex 讀原生 JSONL 紀錄；其他 agent 或找不到紀錄時讀終端機文字。
  */
 export class TranscriptSource {
   private cache = new Map<string, CacheEntry>();
-  private dshFileByPane = new Map<string, string>();
 
   constructor(
-    private readonly client: HerdrClient,
+    private readonly terminal: TranscriptTerminal,
     private readonly terminalLines: () => number,
   ) {}
 
-  async read(pane: PaneInfo): Promise<Transcript> {
+  async read(pane: PaneInfo, includeHistory = false): Promise<Transcript> {
     const kind = pane.agent ?? null;
     try {
       if (kind === 'claude') {
@@ -43,13 +46,11 @@ export class TranscriptSource {
       } else if (kind === 'dsh' || kind === 'dsh-tui') {
         const file = await this.findDshFile(pane);
         if (file) return this.withDshStatus(file, await this.fromFile(pane.pane_id, 'dsh', file, parseDsh));
-        const idle = await this.dshIdleTranscript(pane);
-        if (idle) return idle;
       }
     } catch {
       // 讀不到原生紀錄時改用終端機文字。
     }
-    return this.fromTerminal(pane);
+    return this.fromTerminal(pane, includeHistory);
   }
 
   /** 加上 statusline 腳本保存的方案用量（5 小時、7 天）與上下文上限。 */
@@ -91,14 +92,8 @@ export class TranscriptSource {
     return { paneId, source, ...entry.parsed };
   }
 
-  private async fromTerminal(pane: PaneInfo): Promise<Transcript> {
-    const result = await this.client.request<any>('pane.read', {
-      pane_id: pane.pane_id,
-      source: 'recent_unwrapped',
-      lines: this.terminalLines(),
-      strip_ansi: true,
-    });
-    const text: string = result?.read?.text ?? result?.text ?? '';
+  private async fromTerminal(pane: PaneInfo, includeHistory: boolean): Promise<Transcript> {
+    const text = await this.terminal.readScreen(pane.pane_id, includeHistory ? this.terminalLines() : 0);
     return {
       paneId: pane.pane_id,
       source: 'terminal',
@@ -110,6 +105,7 @@ export class TranscriptSource {
     const session = pane.agent_session;
     if (!session) return null;
     if (session.kind === 'path') return session.value;
+    if (session.transcript_path && await exists(session.transcript_path)) return session.transcript_path;
     const root = path.join(os.homedir(), '.claude', 'projects');
     const name = `${session.value}.jsonl`;
     for (const cwd of [pane.cwd, pane.foreground_cwd]) {
@@ -130,9 +126,13 @@ export class TranscriptSource {
     if (session?.kind === 'path') return session.value;
     // 同一個工作目錄可以有多個 agent；缺少身分時，只能讀取這個 pane 的終端機。
     if (session?.kind !== 'id' || !session.value) return null;
+    if (session.transcript_path && await exists(session.transcript_path)) return session.transcript_path;
     const files = await recentCodexFiles();
-    // 明確的 session 找不到紀錄時，也不可改讀另一個 agent 的對話。
-    return files.find((file) => file.includes(session.value)) ?? null;
+    for (const file of files) {
+      if (!path.basename(file).endsWith(`-${session.value}.jsonl`)) continue;
+      if (await codexSessionId(file) === session.value) return file;
+    }
+    return null;
   }
 
   private async findAgyFile(pane: PaneInfo): Promise<string | null> {
@@ -147,10 +147,7 @@ export class TranscriptSource {
     return null;
   }
 
-  /**
-   * 尋找 dsh-tui 的原生對話紀錄（~/.dsh/sessions/<workspace>/<session-id>/session*.jsonl.zstd）。
-   * 優先使用 pane 的前景 process PID 對照 ~/.dsh-tui/session-mounts.json，再退回該目錄最新的紀錄。
-   */
+  /** 以明確的 session 或前景程序 PID 對應 DeepSeek 紀錄。 */
   private async findDshFile(pane: PaneInfo): Promise<string | null> {
     const session = pane.agent_session;
     if (session?.kind === 'path') return session.value;
@@ -159,49 +156,21 @@ export class TranscriptSource {
       if (byId) return byId;
     }
     const mountedIds = await this.findMountedDshSessions(pane.pane_id);
-    for (const id of mountedIds) {
-      const file = await findDshSessionLogById(id);
-      if (file) {
-        this.dshFileByPane.set(pane.pane_id, file);
-        return file;
-      }
-    }
-    if (mountedIds.length > 0) {
-      // 已掛載新 session 但尚未送出第一則訊息（目錄尚未寫入磁碟）。
-      return null;
-    }
-    const remembered = this.dshFileByPane.get(pane.pane_id);
-    if (remembered && (await exists(remembered))) return remembered;
-    const cwd = pane.foreground_cwd ?? pane.cwd;
-    if (!cwd) return null;
-    const files = await recentDshFilesForCwd(cwd);
-    const claimed = new Set(this.dshFileByPane.values());
-    const found = files.find((f) => !claimed.has(f)) ?? files[0] ?? null;
-    if (found) this.dshFileByPane.set(pane.pane_id, found);
-    return found;
+    return mountedIds.length === 1 ? findDshSessionLogById(mountedIds[0]) : null;
   }
 
   private async findMountedDshSessions(paneId: string): Promise<string[]> {
     try {
-      const [mountsText, procInfo] = await Promise.all([
+      const [mountsText, pid] = await Promise.all([
         fs.readFile(path.join(os.homedir(), '.dsh-tui', 'session-mounts.json'), 'utf8'),
-        this.client.request<any>('pane.process_info', { pane_id: paneId }).catch(() => null),
+        this.terminal.foregroundPid(paneId),
       ]);
       const mounts = JSON.parse(mountsText);
       const owners: { pid: number; sessionIds?: string[] }[] = Array.isArray(mounts?.owners) ? mounts.owners : [];
-      if (!owners.length) return [];
-      const pids = new Set<number>();
-      if (typeof procInfo?.process_info?.foreground_process_group_id === 'number') {
-        pids.add(procInfo.process_info.foreground_process_group_id);
-      }
-      for (const proc of procInfo?.process_info?.foreground_processes ?? []) {
-        if (typeof proc?.pid === 'number') pids.add(proc.pid);
-      }
-      for (const owner of owners) {
-        if (pids.has(owner.pid) && Array.isArray(owner.sessionIds) && owner.sessionIds.length) {
-          return owner.sessionIds;
-        }
-      }
+      if (pid === undefined) return [];
+      return [...new Set(owners.filter((owner) => owner.pid === pid).flatMap((owner) =>
+        Array.isArray(owner.sessionIds) ? owner.sessionIds.filter((id) => typeof id === 'string') : [],
+      ))];
     } catch {
       // 忽略讀取失敗。
     }
@@ -242,22 +211,6 @@ export class TranscriptSource {
     next.effort ??= prefs.effort;
     return next;
   }
-
-  /** 新啟動的 dsh-tui 尚未送出第一則訊息時，直接顯示空白對話並附上目前的模型、effort 與上下文容量。 */
-  private async dshIdleTranscript(pane: PaneInfo): Promise<Transcript | null> {
-    const prefs = await readDshPrefs();
-    return {
-      paneId: pane.pane_id,
-      source: 'dsh',
-      messages: [],
-      model: prefs.model,
-      effort: prefs.effort,
-      usage: {
-        contextTokens: 0,
-        contextWindow: 1_048_576,
-      },
-    };
-  }
 }
 
 async function exists(file: string): Promise<boolean> {
@@ -266,6 +219,20 @@ async function exists(file: string): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+async function codexSessionId(file: string): Promise<string | undefined> {
+  const handle = await fs.open(file, 'r').catch(() => undefined);
+  if (!handle) return undefined;
+  try {
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(64 * 1024), 0, 64 * 1024, 0);
+    const header = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8').split('\n', 1)[0]);
+    if (header?.type === 'session_meta' && typeof header.payload?.id === 'string') return header.payload.id;
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close();
   }
 }
 
@@ -331,22 +298,6 @@ async function findDshSessionLogById(sessionId: string): Promise<string | null> 
     }
   }
   return null;
-}
-
-async function recentDshFilesForCwd(cwd: string): Promise<string[]> {
-  const targetDir = dshWorkspaceDirName(cwd);
-  const candidates: { file: string; mtime: number }[] = [];
-  for (const root of dshSessionRoots()) {
-    const wsDir = path.join(root, targetDir);
-    const sessions = await fs.readdir(wsDir).catch(() => [] as string[]);
-    for (const sid of sessions) {
-      const logFile = await selectDshGenerationLog(path.join(wsDir, sid));
-      if (!logFile) continue;
-      const stat = await fs.stat(logFile).catch(() => null);
-      if (stat) candidates.push({ file: logFile, mtime: stat.mtimeMs });
-    }
-  }
-  return candidates.sort((a, b) => b.mtime - a.mtime).map((c) => c.file);
 }
 
 async function readDshPrefs(): Promise<{ model?: string; effort?: string }> {

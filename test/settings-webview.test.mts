@@ -51,6 +51,21 @@ function fixture(language = 'en') {
   return { window, document, sent, state, snapshot, emit, click, edit, enter, poll };
 }
 
+test('memory connection details are hidden until the optional integration is enabled', async () => {
+  for (const enabled of [false, true]) {
+    const f = fixture();
+    try {
+      f.snapshot.diagnostics.claudeMemEnabled = enabled;
+      f.snapshot.diagnostics.claudeMemUrl = 'https://memory.example.test';
+      f.enter(); f.click('[data-settings-section="connection"]');
+      const diagnostics = f.document.querySelector('.settings-diagnostics')!.textContent;
+      assert.match(diagnostics, /Memory storageLocal storage/);
+      if (enabled) assert.match(diagnostics, /Claude-mem URLhttps:\/\/memory.example.test/);
+      else assert.doesNotMatch(diagnostics, /Claude-mem|memory.example.test/);
+    } finally { await f.window.happyDOM.close(); }
+  }
+});
+
 test('settings is reachable before initial state, disconnected, and without a Herdr workspace', async () => {
   const f = fixture();
   try {

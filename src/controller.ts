@@ -8,12 +8,13 @@ import { effortLabel, menuKind, nextKey, normalizeLabel, parseDialog, parseMenu,
 import { CollaborationService } from './collaboration/service';
 import type { AgentIdentity, CollaborationTask, LivePane } from './collaboration/types';
 import { Commands } from './commands';
-import { HerdrClient, HerdrError, HerdrEvents, resolveSocketPath } from './herdr/client';
+import { HerdrError } from './herdr/client';
+import { HerdrRuntime } from './herdr/runtime';
 import type { PaneInfo, Snapshot, WorktreeList } from './herdr/types';
 import { t } from './l10n.ts';
 import { ClaudeMemClient, memoryFingerprint } from './memory/claudeMem';
+import { isLocalMemoryId, isMemoryId, MemoryProvider, type MemoryId } from './memory/types';
 import {
-  agentName,
   buildShellCommand,
   buildStartArgs,
   normalizePresets,
@@ -25,6 +26,7 @@ import {
 import type { AgentView, CompletionItem, FromWebview, ProjectState, QueuedView, TabView, ToWebview, Transcript, WorktreeView } from './shared';
 import { TranscriptSource } from './transcript/source';
 import { DeepseekUsageTracker } from './deepseekUsage';
+import { AGENT_CATALOG } from './settings/catalog';
 
 const run = promisify(execFile);
 
@@ -32,6 +34,14 @@ const run = promisify(execFile);
 interface QueuedMessage extends QueuedView {
   model?: string;
   effort?: string;
+  target?: QueueTarget;
+  uncertain?: boolean;
+  autoPaused?: boolean;
+}
+
+interface QueueTarget {
+  expectedInstance: string;
+  expectedSession?: PaneInfo['agent_session'];
 }
 
 interface PaneMemory {
@@ -48,14 +58,25 @@ interface TranscriptSnapshot {
 function paneIdentity(pane: LivePane): AgentIdentity {
   return {
     paneId: pane.pane_id, tabId: pane.tab_id, harness: pane.agent ?? pane.display_agent ?? 'terminal',
-    terminalId: pane.terminal_id,
+    terminalId: pane.terminal_id, coreId: pane.core_id, instanceId: pane.instance_id,
     session: pane.agent_session ? { kind: pane.agent_session.kind, value: pane.agent_session.value, source: pane.agent_session.source } : undefined,
   };
 }
 
 function sameIdentity(a: AgentIdentity, b: AgentIdentity): boolean {
   return a.paneId === b.paneId && a.tabId === b.tabId && a.harness === b.harness
-    && a.terminalId === b.terminalId && a.session?.kind === b.session?.kind && a.session?.value === b.session?.value;
+    && a.terminalId === b.terminalId && a.coreId === b.coreId && a.instanceId === b.instanceId
+    && a.session?.kind === b.session?.kind && a.session?.value === b.session?.value;
+}
+
+function queueTarget(pane: PaneInfo | undefined): QueueTarget | undefined {
+  if (!pane?.instance_id) return undefined;
+  return { expectedInstance: pane.instance_id, expectedSession: pane.agent_session ? { ...pane.agent_session } : undefined };
+}
+
+function sameQueueTarget(a: QueueTarget | undefined, b: QueueTarget | undefined): boolean {
+  return Boolean(a && b && a.expectedInstance === b.expectedInstance
+    && a.expectedSession?.kind === b.expectedSession?.kind && a.expectedSession?.value === b.expectedSession?.value);
 }
 
 const PANE_MEMORY_KEY = 'herdr.paneMemory';
@@ -64,8 +85,8 @@ export const SHELL_PRESET = '__shell__';
 const SELECTED_WORKTREE_KEY = 'herdr.selectedWorktree';
 
 export class Controller implements vscode.Disposable {
-  readonly client: HerdrClient;
-  private readonly events: HerdrEvents;
+  readonly client: HerdrRuntime;
+  private readonly events: { dispose(): void };
   private readonly transcripts: TranscriptSource;
   private snapshot: Snapshot | null = null;
   private worktrees: WorktreeList | null = null;
@@ -76,7 +97,7 @@ export class Controller implements vscode.Disposable {
   private screenPanes = new Set<string>();
   /** 每個 pane 的訊息佇列。agent 回到空閒後依序送出。 */
   private queues = new Map<string, QueuedMessage[]>();
-  private delivering = new Set<string>();
+  private delivering = new Map<string, number>();
   private nextQueueId = 1;
   private readonly commands: Commands;
   private refreshTimer: NodeJS.Timeout | undefined;
@@ -100,9 +121,8 @@ export class Controller implements vscode.Disposable {
     globalMemento?: vscode.Memento,
     integration?: { storageDir: string; cliPath: string },
   ) {
-    this.client = new HerdrClient(resolveSocketPath(config().get<string>('socketPath')));
+    this.client = new HerdrRuntime(runtimeOptions());
     this.transcripts = new TranscriptSource(this.client, () => config().get<number>('transcriptLines') ?? 400);
-    this.events = new HerdrEvents(this.client);
     this.commands = new Commands(globalMemento ?? memento);
     this.memoryClient = new ClaudeMemClient(() => ({
       baseUrl: config().get<string>('claudeMemUrl'),
@@ -114,16 +134,26 @@ export class Controller implements vscode.Disposable {
       nodeCommand: config().get<string>('collaborationNodePath') || 'node',
       host: {
         listPanes: () => this.livePanes(),
-        listPresets: () => this.presets().filter((preset) => preset.kind && preset.enabled !== false).map((preset) => ({
+        listPresets: () => this.presets().filter((preset) => supportsCollaboration(preset.kind) && preset.enabled !== false).map((preset) => ({
           id: preset.id, label: preset.label, kind: preset.kind!, models: preset.models, efforts: preset.efforts,
         })),
-        prompt: (paneId, text, options) => this.client.request('agent.prompt', {
-          target: paneId, text,
-          ...(options?.wait ? { wait: { until: ['idle', 'done', 'blocked'], timeout_ms: options.timeoutMs } } : {}),
-        }, options?.wait ? options.timeoutMs + 5000 : 15000),
+        prompt: async (paneId, text, options) => {
+          const pane = (await this.livePanes()).find((item) => item.pane_id === paneId);
+          if (!pane?.agent_session || !pane.instance_id || (options?.expected && !sameIdentity(options.expected, paneIdentity(pane)))) {
+            throw new Error(t("The agent session could not be verified."));
+          }
+          return this.client.send(paneId, text, {
+            wait: options?.wait, timeoutMs: options?.timeoutMs,
+            expectedInstance: pane.instance_id, expectedSession: pane.agent_session,
+          });
+        },
         createAgent: (presetId, tabId, model, effort) => this.createCollaborationAgent(presetId, tabId, model, effort),
-        pausePlanner: async (paneId) => {
-          await this.client.request('agent.send_keys', { target: paneId, keys: ['esc'] });
+        pausePlanner: async (paneId, expected) => {
+          const pane = (await this.livePanes()).find((item) => item.pane_id === paneId);
+          if (!pane?.agent_session || !pane.instance_id || (expected && !sameIdentity(expected, paneIdentity(pane)))) {
+            throw new Error(t("The agent session could not be verified."));
+          }
+          await this.client.interrupt(paneId, queueTarget(pane));
         },
         captureCheckpoint: (task) => this.captureCheckpoint(task),
         publish: (tasks) => this.publishCollaboration(tasks),
@@ -132,12 +162,8 @@ export class Controller implements vscode.Disposable {
     this.collaborationReady = this.collaboration.initialize().catch((error) => {
       this.collaborationError = describe(error);
     });
-    this.events.on('change', () => this.scheduleRefresh(150));
-    this.events.on('connected', () => this.scheduleRefresh(0));
-    this.events.on('disconnected', () => this.scheduleRefresh(0));
-    this.events.on('subscribeFailed', () => this.scheduleRefresh(500));
-    this.events.start();
-    // 事件可能漏接（例如終端機標題改變或執行中的對話紀錄更新），所以工作中每 1.5 秒、平時每 3 秒檢查一次。
+    this.events = this.client.events(() => this.scheduleRefresh(150));
+    // 另行查看桌面視窗配置與對話檔案的更新。
     this.pollTimer = setInterval(() => {
       const pane = this.openPaneId ? this.pane(this.openPaneId) : undefined;
       if (pane?.agent_status === 'working' || pane?.agent_status === 'blocked') void this.pushTranscript();
@@ -149,9 +175,9 @@ export class Controller implements vscode.Disposable {
         this.scheduleRefresh(0);
       }),
       vscode.workspace.onDidChangeConfiguration((event) => {
-        if (event.affectsConfiguration('herdr.socketPath')) {
-          this.client.socketPath = resolveSocketPath(config().get<string>('socketPath'));
-          this.events.reconnectNow();
+        if (['coreExecutable', 'coreSession', 'coreSocketPath', 'appExecutable'].some((key) => event.affectsConfiguration(`herdr.${key}`))) {
+          this.snapshot = null;
+          this.client.configure(runtimeOptions());
         }
         if (event.affectsConfiguration('herdr')) this.scheduleRefresh(0);
       }),
@@ -163,6 +189,7 @@ export class Controller implements vscode.Disposable {
     clearTimeout(this.refreshTimer);
     clearInterval(this.pollTimer);
     this.events.dispose();
+    this.client.dispose();
     this.disposal = this.collaboration.dispose().catch(() => undefined);
     this.disposables.forEach((item) => item.dispose());
     return this.disposal;
@@ -223,7 +250,7 @@ export class Controller implements vscode.Disposable {
   async refresh(): Promise<void> {
     if (this.refreshing) {
       this.refreshAgain = true;
-      return this.refreshing;
+      return this.refreshing.then(() => this.refreshing ?? undefined);
     }
     this.refreshing = this.doRefresh().finally(() => {
       this.refreshing = null;
@@ -245,59 +272,64 @@ export class Controller implements vscode.Disposable {
       workspaceId: null,
       workspaceLabel: null,
       tabs: [],
-      presets: presets.map(toPresetView),
+      presets: presets.map((preset) => ({ ...toPresetView(preset), canAutomate: supportsCollaboration(preset.kind) })),
+      claudeMemEnabled: this.claudeMemEnabled(),
     };
     try {
       this.gitRoot ??= await findGitRoot();
-      this.snapshot = await this.client.snapshot();
-      base.connected = true;
+      this.worktrees = this.gitRoot ? await this.client.worktrees(this.gitRoot).catch(() => null) : null;
       if (!this.gitRoot) {
-        this.publish({ ...base, error: t("No Git project is open in this VS Code window.") });
+        this.snapshot = await this.client.snapshot([]);
+        this.publish({ ...base, connected: true, error: t("No Git project is open in this VS Code window.") });
         return;
       }
-      this.worktrees = await this.client
-        .request<WorktreeList>('worktree.list', { cwd: this.gitRoot })
-        .catch(() => null);
+      base.repoName = this.worktrees?.source.repo_name ?? path.basename(this.gitRoot);
+      base.repoRoot = this.worktrees?.source.repo_root ?? this.gitRoot;
       const selected = this.selectedWorktreePath();
       const worktrees: WorktreeView[] = (this.worktrees?.worktrees ?? [])
         .filter((tree) => !tree.is_bare && !tree.is_prunable)
         .map((tree) => ({
           path: tree.path,
           branch: tree.branch ?? (tree.is_detached ? t("(detached) {0}", shortPath(tree.path)) : path.basename(tree.path)),
-          workspaceId: tree.open_workspace_id ?? null,
+          workspaceId: null,
           current: samePath(tree.path, selected),
         }));
-      const current = worktrees.find((tree) => tree.current);
-      const workspaceId = current?.workspaceId ?? this.workspaceByCwd(selected);
+      base.worktrees = worktrees;
+      this.snapshot = await this.client.snapshot(this.checkoutPaths());
+      base.connected = true;
+      for (const tree of worktrees) {
+        const desktopWorkspace = this.snapshot.workspaces.find((workspace) => workspace.desktop && workspace.cwd && samePath(workspace.cwd, tree.path));
+        tree.workspaceId = desktopWorkspace?.workspace_id ?? null;
+      }
+      const workspaceId = this.workspaceByCwd(selected);
       const workspace = this.snapshot.workspaces.find((item) => item.workspace_id === workspaceId);
       const state: ProjectState = {
         ...base,
-        repoName: this.worktrees?.source.repo_name ?? path.basename(this.gitRoot),
-        repoRoot: this.worktrees?.source.repo_root ?? this.gitRoot,
-        worktrees,
         workspaceId: workspace ? workspace.workspace_id : null,
         workspaceLabel: workspace?.label ?? null,
+        canCreateDesktopSpace: this.client.diagnostics.desktopVerified && !workspace?.desktop,
         tabs: workspace ? this.buildTabs(workspace.workspace_id, presets) : [],
       };
-      this.events.watchPanes(
-        this.snapshot.panes.filter((pane) => pane.workspace_id === state.workspaceId).map((pane) => pane.pane_id),
-      );
       this.publish(state);
       await this.collaborationReady;
-      if (!this.collaborationError) {
+      if (!this.collaborationError && this.snapshot) {
         const liveTabs = new Map(this.snapshot.tabs.map((tab) => [tab.tab_id, tab]));
-        for (const task of this.collaboration.getTasks()) {
-          if (task.status !== 'archived' && !liveTabs.has(task.tabId)) await this.collaboration.archiveTask(task.tabId);
+        for (const task of this.collaboration.getTasks().filter((item) => samePath(item.repositoryRoot, this.gitRoot!))) {
           const label = liveTabs.get(task.tabId)?.label;
-          if (task.status !== 'archived' && label && label !== task.title) await this.collaboration.updateTaskTitle(task.id, label);
+          if (task.status !== 'archived' && label && label !== task.title) {
+            await this.collaboration.updateTaskTitle(task.id, label).catch(() => undefined);
+          }
         }
         this.publishCollaboration();
         this.scheduleCheckpoints();
       }
       this.drainQueues();
-      if (this.openPaneId) await this.pushTranscript();
+      if (this.openPaneId) await this.pushTranscript().catch(() => undefined);
     } catch (error) {
-      this.publish({ ...base, error: describe(error) });
+      this.snapshot = null;
+      this.publish({ ...base, connected: false, error: describe(error) });
+      await this.collaborationReady;
+      if (!this.collaborationError) this.publishCollaboration();
     }
   }
 
@@ -307,11 +339,19 @@ export class Controller implements vscode.Disposable {
   }
 
   private publishCollaboration(tasks = this.collaboration.getTasks()): void {
-    this.post({ type: 'collaborationState', tasks: tasks.filter((task) => this.gitRoot && samePath(task.repositoryRoot, this.gitRoot)) });
+    this.post({
+      type: 'collaborationState',
+      tasks: tasks.filter((task) => this.gitRoot && samePath(task.repositoryRoot, this.gitRoot)).map((task) => this.historyView(task)),
+    });
+  }
+
+  private historyView(task: CollaborationTask): CollaborationTask {
+    const live = this.snapshot?.tabs.some((tab) => tab.tab_id === task.tabId);
+    return task.status === 'archived' || live ? task : { ...task, status: 'archived' };
   }
 
   private async livePanes(): Promise<LivePane[]> {
-    const snapshot = await this.client.snapshot();
+    const snapshot = await this.client.snapshot(this.checkoutPaths());
     const agents = new Map(snapshot.agents.map((agent) => [agent.pane_id, agent]));
     return snapshot.panes.map((pane) => ({ ...pane, ...agents.get(pane.pane_id) }));
   }
@@ -322,7 +362,8 @@ export class Controller implements vscode.Disposable {
     const repositoryRoot = this.gitRoot;
     const workspaceId = this.snapshot?.tabs.find((item) => item.tab_id === tabId)?.workspace_id ?? (tab ? this.state?.workspaceId : undefined);
     const checkoutPath = repositoryRoot ? (
-      this.worktrees?.worktrees.find((tree) => workspaceId && tree.open_workspace_id === workspaceId)?.path
+      this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === workspaceId)?.cwd
+      ?? this.worktrees?.worktrees.find((tree) => workspaceId && tree.open_workspace_id === workspaceId)?.path
       ?? this.state?.worktrees.find((tree) => workspaceId && tree.workspaceId === workspaceId)?.path
       ?? this.state?.worktrees.find((tree) => tree.current)?.path
       ?? this.selectedWorktreePath()
@@ -335,7 +376,7 @@ export class Controller implements vscode.Disposable {
       if (!repositoryRoot || !samePath(existing.repositoryRoot, repositoryRoot)) throw new Error(t("This task does not belong to the current project."));
       this.publishCollaboration();
       if (tab && existing.status !== 'archived' && existing.title !== tab.label) return this.collaboration.updateTaskTitle(existing.id, tab.label);
-      return existing;
+      return this.historyView(existing);
     }
     if (!tab || !repositoryRoot || !checkoutPath) throw new Error(t("The current task could not be found. Refresh and try again."));
     const agents = tab.agents.filter((agent) => agent.status !== 'shell' && agent.kind);
@@ -362,6 +403,11 @@ export class Controller implements vscode.Disposable {
     await this.collaboration.enablePlanner(task.id);
   }
 
+  async disableCollaboration(tabId: string): Promise<void> {
+    const task = await this.openTask(tabId);
+    await this.collaboration.disablePlanner(task.id);
+  }
+
   async copyCollaborationPrompt(tabId: string): Promise<void> {
     const task = await this.openTask(tabId);
     await vscode.env.clipboard.writeText(this.collaboration.getCollaborationPrompt(task.id));
@@ -380,9 +426,18 @@ export class Controller implements vscode.Disposable {
     await this.collaboration.answerFromUser(task.id, requestId, text);
   }
 
-  async saveTaskMemory(message: Extract<FromWebview, { type: 'saveTaskMemory' }>): Promise<number> {
+  private claudeMemEnabled(): boolean {
+    return config().get<boolean>('claudeMemEnabled') === true;
+  }
+
+  async saveTaskMemory(message: Extract<FromWebview, { type: 'saveTaskMemory' }>): Promise<MemoryId> {
+    const provider = message.provider ?? MemoryProvider.Local;
+    if (provider !== MemoryProvider.Local && provider !== MemoryProvider.ClaudeMem) throw new Error(t('The memory storage destination is invalid.'));
+    if (provider === MemoryProvider.ClaudeMem && !this.claudeMemEnabled()) throw new Error(t('Claude-mem is disabled. Enable the optional integration in VS Code settings before saving there.'));
     const task = await this.openTask(message.tabId);
     if (task.status === 'archived') throw new Error(t("This task is archived. Its memories are read-only."));
+    if (!message.title.trim()) throw new Error(t('Enter a memory title.'));
+    if (!message.text.trim()) throw new Error(t('Enter the memory content to save.'));
     if (message.text.length > 200_000 || message.title.length > 500) throw new Error(t("The memory is too long. Select the passages you want to keep."));
     if (message.source) {
       const source = message.source;
@@ -394,6 +449,12 @@ export class Controller implements vscode.Disposable {
       }
       await this.collaboration.registerParticipant(task.id, source.paneId);
     }
+    if (provider === MemoryProvider.Local) {
+      const saved = await this.collaboration.saveLocalMemory(task.id, { title: message.title, text: message.text, source: message.source });
+      return saved.id;
+    }
+    // Recheck after source validation, before reading any external settings or sending content.
+    if (!this.claudeMemEnabled()) throw new Error(t('Claude-mem is disabled. Enable the optional integration in VS Code settings before saving there.'));
     const saved = await this.memoryClient.save({
       title: message.title, text: message.text, cwd: task.checkoutPath,
       metadata: {
@@ -402,15 +463,22 @@ export class Controller implements vscode.Disposable {
         herdr: { taskId: task.id, tabId: task.tabId, source: message.source },
       },
     });
-    await this.collaboration.addMemoryReference(task.id, { ...saved, source: message.source });
+    await this.collaboration.addMemoryReference(task.id, { ...saved, provider: MemoryProvider.ClaudeMem, source: message.source });
     return saved.id;
+  }
+
+  async deleteTaskMemory(tabId: string, memoryId: MemoryId): Promise<void> {
+    if (!isMemoryId(memoryId)) throw new Error(t('The memory ID is invalid.'));
+    const task = await this.openTask(tabId);
+    if (task.status === 'archived') throw new Error(t("This task is archived. Its memories are read-only."));
+    await this.collaboration.removeMemoryReference(task.id, memoryId);
   }
 
   private plannerReadOnly(paneId: string): string | undefined {
     const pane = this.pane(paneId);
     if (!pane) return undefined;
     const task = this.collaboration?.getTaskForTab(pane.tab_id);
-    if (!task) return undefined;
+    if (!task?.enabled) return undefined;
     if (task.status === 'handoff_pending' && task.planner.paneId === paneId) return t("A planner handoff is in progress. The previous planning turn is paused.");
     if (task.status === 'handoff_pending' && task.handoffs.some((handoff) => handoff.status === 'awaiting_accept' && handoff.target?.paneId === paneId)) {
       return t("Waiting for the new planner to explicitly accept the handoff. Complete the handoff first.");
@@ -443,6 +511,7 @@ export class Controller implements vscode.Disposable {
     const now = Date.now();
     for (const task of this.collaboration.getTasks()) {
       if (!this.gitRoot || !samePath(task.repositoryRoot, this.gitRoot) || task.status !== 'active') continue;
+      if (!this.snapshot?.tabs.some((tab) => tab.tab_id === task.tabId)) continue;
       if (this.checkpointing.has(task.id) || now - (this.checkpointTimes.get(task.id) ?? 0) < 30_000) continue;
       this.checkpointTimes.set(task.id, now);
       this.checkpointing.add(task.id);
@@ -480,7 +549,7 @@ export class Controller implements vscode.Disposable {
       const queue = sameSession ? this.queues.get(participant.paneId) ?? [] : [];
       if (queue.length) lines.push('Queued user requests (not sent yet):', ...queue.map((item) => item.text));
     }
-    if (task.memoryReferences.length) lines.push('\n## Memories saved for this task', ...task.memoryReferences.map((memory) => `#${memory.id} ${memory.title ?? ''}\n${memory.text ?? '(retrieve from Claude-mem by ID)'}`));
+    if (task.memoryReferences.length) lines.push('\n## Memories saved for this task', ...task.memoryReferences.map((memory) => `${isLocalMemoryId(memory.id) ? 'Local memory' : 'Claude-mem'} #${memory.id} ${memory.title ?? ''}\n${memory.text ?? '(saved content unavailable)'}`));
     const text = lines.join('\n');
     return text.length > 100_000 ? `${text.slice(0, 100_000)}\n[Checkpoint text was truncated. Check the original pane or native transcript for earlier content.]` : text;
   }
@@ -492,18 +561,14 @@ export class Controller implements vscode.Disposable {
     const preset = this.presets().find((item) => item.id === presetId);
     if (!preset?.kind) throw new Error(t("Automatic collaboration requires an agent kind recognized by Herdr. Start custom shell agents manually and confirm that Herdr recognizes them."));
     if (preset.enabled === false) throw new Error(t('Agent preset {0} is disabled. Enable it in Settings before starting a new agent.', preset.label));
+    if (!supportsCollaboration(preset.kind)) throw new Error(t("Agent preset {0} does not provide a verifiable session for collaboration.", preset.label));
     const live = await this.livePanes();
     const anchor = live.find((pane) => pane.tab_id === tabId && pane.pane_id === task.planner.paneId)
       ?? live.find((pane) => pane.tab_id === tabId);
     if (!anchor) throw new Error(t("The original task tab is closed. A collaborator cannot be created in a different tab."));
-    const split = await this.client.request<any>('pane.split', { target_pane_id: anchor.pane_id, direction: 'right', cwd: task.checkoutPath, focus: false });
-    const paneId: string = split.pane.pane_id;
     const chosenModel = model || preset.defaultModel, chosenEffort = effort || preset.defaultEffort;
+    const paneId = await this.launchPreset(preset, task.checkoutPath, tabId, chosenModel, chosenEffort);
     await this.rememberPane(paneId, { presetId, model: chosenModel, effort: chosenEffort });
-    await this.startWithRetry({
-      name: agentName(presetId, live.map((pane) => pane.name ?? '').filter(Boolean)), kind: preset.kind, pane_id: paneId,
-      args: buildStartArgs(preset, chosenModel, chosenEffort), timeout_ms: 60000,
-    });
     this.scheduleRefresh(0);
     return paneId;
   }
@@ -515,10 +580,13 @@ export class Controller implements vscode.Disposable {
     return exists ? choice! : this.gitRoot!;
   }
 
-  /** worktree.list 沒有回報 workspace 時，用 pane 的工作目錄找。 */
+  private checkoutPaths(): string[] {
+    return this.worktrees?.worktrees.filter((tree) => !tree.is_bare && !tree.is_prunable).map((tree) => tree.path)
+      ?? (this.gitRoot ? [this.gitRoot] : []);
+  }
+
   private workspaceByCwd(root: string): string | null {
-    const pane = this.snapshot?.panes.find((item) => item.cwd && isInside(item.cwd, root));
-    return pane?.workspace_id ?? null;
+    return this.snapshot?.workspaces.find((workspace) => workspace.cwd && samePath(workspace.cwd, root))?.workspace_id ?? null;
   }
 
   private buildTabs(workspaceId: string, presets: AgentPreset[]): TabView[] {
@@ -535,7 +603,7 @@ export class Controller implements vscode.Disposable {
             const agent = agentsByPane.get(pane.pane_id) ?? pane;
             const remembered = memory[pane.pane_id];
             const preset = presets.find((item) => item.id === remembered?.presetId) ?? presetForKind(presets, agent.agent ?? null);
-            const kind = agent.agent ?? preset?.kind ?? (remembered?.presetId === 'deepseek' ? 'dsh-tui' : null);
+            const kind = pane.shell ? null : (agent.agent ?? preset?.kind ?? (remembered?.presetId === 'deepseek' ? 'dsh-tui' : null));
             const presetId = remembered?.presetId ?? preset?.id ?? null;
             return {
               paneId: pane.pane_id,
@@ -543,7 +611,7 @@ export class Controller implements vscode.Disposable {
               name: agent.name ?? null,
               kind: agent.display_agent ?? kind,
               presetId,
-              status: kind ? (agent.agent_status ?? 'idle') : 'shell',
+              status: pane.shell ? 'shell' : (agent.agent_status ?? 'unknown'),
               title: agent.terminal_title_stripped || agent.title || pane.label || '',
               focused: pane.focused,
             };
@@ -611,7 +679,11 @@ export class Controller implements vscode.Disposable {
       if (this.screenPanes.has(paneId) || dialog.length || pane.agent_status === 'blocked') transcript.screen = screen;
     }
     if (transcript.source === 'dsh') transcript.deepseek = await this.deepseek.read();
-    transcript.queue = (this.queues.get(paneId) ?? []).map(({ id, text, attachments }) => ({ id, text, attachments }));
+    const target = queueTarget(pane);
+    transcript.queue = (this.queues.get(paneId) ?? []).map((item) => ({
+      id: item.id, text: item.text, attachments: item.attachments,
+      delivery: item.uncertain ? 'uncertain' : item.autoPaused || !sameQueueTarget(item.target, target) ? 'paused' : undefined,
+    }));
     this.transcriptSnapshots.set(paneId, { identity: paneIdentity(pane), transcript });
     const task = this.collaboration?.getTaskForTab?.(pane.tab_id);
     if (task && pane.agent_session?.value && !task.participants.some((participant) => sameIdentity(participant, paneIdentity(pane)))) {
@@ -623,11 +695,11 @@ export class Controller implements vscode.Disposable {
   // ---------- 使用者動作 ----------
 
   async focusTab(tabId: string): Promise<void> {
-    await this.client.request('tab.focus', { tab_id: tabId });
+    if (this.snapshot?.desktop_tab_ids?.includes(tabId)) await this.client.focusTab(tabId);
   }
 
   async focusPane(paneId: string): Promise<void> {
-    await this.client.request('pane.focus', { pane_id: paneId });
+    await this.client.focusPane(paneId);
   }
 
   async switchWorktree(worktreePath: string): Promise<void> {
@@ -640,59 +712,31 @@ export class Controller implements vscode.Disposable {
 
   async createWorktree(branch: string): Promise<void> {
     if (!this.gitRoot) throw new Error(t("No Git project is open."));
-    const result = await this.client.request<any>(
-      'worktree.create',
-      { cwd: this.gitRoot, branch, focus: false },
-      120000,
-    );
-    const createdPath: string | undefined = result?.worktree?.path ?? result?.path;
-    await this.refresh();
-    if (createdPath) await this.switchWorktree(createdPath);
+    const createdPath = await this.client.createWorktree(this.gitRoot, branch);
+    await this.switchWorktree(createdPath);
   }
 
   /** 為目前選擇的 worktree 建立 herdr workspace。 */
   async createWorkspace(): Promise<void> {
     if (!this.gitRoot) throw new Error(t("No Git project is open."));
-    const target = this.selectedWorktreePath();
-    const tree = this.worktrees?.worktrees.find((item) => samePath(item.path, target));
-    if (tree?.is_linked_worktree) {
-      await this.client.request('worktree.open', { path: tree.path, focus: false }, 60000);
-    } else {
-      await this.client.request('workspace.create', {
-        cwd: target,
-        label: this.worktrees?.source.repo_name ?? path.basename(target),
-        focus: false,
-      });
-    }
+    const cwd = this.selectedWorktreePath();
+    await this.client.createWorkspace(cwd, this.worktrees?.source.repo_name ?? path.basename(cwd));
     await this.refresh();
   }
 
-  /** 新增一個 tab（一個新對話）。回傳新 tab 的根 pane。 */
-  private async createTab(label: string): Promise<string> {
-    const state = this.requireWorkspace();
-    const result = await this.client.request<any>('tab.create', {
-      workspace_id: state.workspaceId,
-      cwd: this.selectedWorktreePath(),
-      label,
-      focus: false,
-    });
-    return result.root_pane.pane_id;
-  }
-
   async newTab(): Promise<void> {
-    await this.createTab(t("New conversation"));
+    await this.client.launch({ cwd: this.launchCheckout(), label: t("New conversation") });
     await this.refresh();
   }
 
   /**
    * 新增 agent。
-   * tabId 為 null 時建立新 tab；否則在該 tab 內使用空的 shell pane，沒有空 pane 時切分出新 pane。
+   * 有 tabId 時，在該 tab 新增終端機。否則建立新 tab。
    * 回傳新 agent 所在的 pane。
    */
   async newAgent(presetId: string, tabId: string | null, model?: string, effort?: string): Promise<string> {
     if (presetId === SHELL_PRESET) {
-      this.requireWorkspace();
-      const paneId = tabId ? await this.splitPane(tabId) : await this.createTab(t("Terminal"));
+      const paneId = await this.client.launch({ cwd: this.launchCheckout(tabId), tabId: tabId ?? undefined, label: t("Terminal") });
       await this.refresh();
       return paneId;
     }
@@ -701,87 +745,24 @@ export class Controller implements vscode.Disposable {
     if (preset.enabled === false) throw new Error(t('Agent preset {0} is disabled. Enable it in Settings before starting a new agent.', preset.label));
     model ||= preset.defaultModel;
     effort ||= preset.defaultEffort;
-    this.requireWorkspace();
-    const paneId = tabId ? await this.paneForNewAgent(tabId) : await this.createTab(preset.label);
+    const paneId = await this.launchPreset(preset, this.launchCheckout(tabId), tabId, model, effort);
     await this.rememberPane(paneId, { presetId: preset.id, model, effort });
-    if (preset.kind) {
-      const taken = (this.snapshot?.agents ?? []).map((agent) => agent.name ?? '').filter(Boolean);
-      await this.startWithRetry({
-        name: agentName(preset.id, taken),
-        kind: preset.kind,
-        pane_id: paneId,
-        args: buildStartArgs(preset, model, effort),
-        timeout_ms: 60000,
-      });
-    } else {
-      await this.waitForShell(paneId);
-      if (preset.id === 'deepseek') {
-        await this.syncDshPrefs(model, effort);
-      }
-      await this.sendShellLine(paneId, buildShellCommand(preset, model, effort));
-      await this.waitForCustomAgent(paneId, preset.id);
-    }
     await this.refresh();
     return paneId;
   }
 
-  private async paneForNewAgent(tabId: string): Promise<string> {
-    const panes = (this.snapshot?.panes ?? []).filter((pane) => pane.tab_id === tabId);
-    const idle = panes.find((pane) => !pane.agent && !this.paneMemory()[pane.pane_id]);
-    if (idle) return idle.pane_id;
-    return this.splitPane(tabId);
-  }
-
-  private async splitPane(tabId: string): Promise<string> {
-    const panes = (this.snapshot?.panes ?? []).filter((pane) => pane.tab_id === tabId);
-    const target = panes[panes.length - 1];
-    const result = await this.client.request<any>('pane.split', {
-      target_pane_id: target?.pane_id ?? null,
-      direction: panes.length % 2 === 1 ? 'right' : 'down',
-      cwd: this.selectedWorktreePath(),
-      focus: false,
-    });
-    return result.pane.pane_id;
-  }
-
-  /** 新 pane 的 shell 需要一點時間才會出現提示字元，所以 agent.start 失敗時重試。 */
-  private async startWithRetry(params: Record<string, unknown>): Promise<void> {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      try {
-        await this.client.request('agent.start', params, 70000);
-        return;
-      } catch (error) {
-        lastError = error;
-        if (!(error instanceof HerdrError)) throw error;
-        // agent 已啟動，但停在確認畫面（例如信任資料夾）。名稱仍可使用，交給使用者處理。
-        if (error.code === 'agent_not_ready') return;
-        if (error.code !== 'agent_pane_busy') throw error;
-        await sleep(500);
-      }
+  private async launchPreset(preset: AgentPreset, cwd: string, tabId: string | null, model?: string, effort?: string): Promise<string> {
+    const location = { cwd, tabId: tabId ?? undefined, label: preset.label };
+    if (preset.command) {
+      if (preset.id === 'deepseek') await this.syncDshPrefs(model, effort);
+      return this.client.launch({ ...location, agent: preset.id === 'deepseek' ? 'dsh-tui' : undefined, line: buildShellCommand(preset, model, effort) });
     }
-    throw lastError;
-  }
-
-  private async waitForShell(paneId: string): Promise<void> {
-    await this.client
-      .request('pane.wait_for_output', {
-          pane_id: paneId,
-          source: 'visible',
-          match: { type: 'regex', value: '[$%#>❯]\\s*$' },
-          timeout_ms: 5000,
-        }, 7000)
-      .catch(() => sleep(800));
-  }
-
-  /** 送出一行文字並按 Enter。部分 herdr 版本不接受同時帶 text 與 keys 的 pane.send_input，因此拆開或自動退回。 */
-  private async sendShellLine(paneId: string, text: string): Promise<void> {
-    try {
-      await this.client.request('pane.send_text', { pane_id: paneId, text });
-      await this.client.request('pane.send_keys', { pane_id: paneId, keys: ['enter'] });
-    } catch {
-      await this.client.request('pane.send_input', { pane_id: paneId, text, keys: ['enter'] });
-    }
+    const executable = executableForKind(preset.kind);
+    if (!executable) throw new Error(t("Set an executable command for the agent preset {0}.", preset.label));
+    const args = buildStartArgs(preset, model, effort);
+    // hc --skill 要求 Codex 保留終端機環境，讓協作與 SessionStart 能識別目前終端機。
+    if (preset.kind === 'codex' && !args.includes('--no-daemon')) args.unshift('--no-daemon');
+    return this.client.launch({ ...location, agent: preset.kind, args: [executable, ...args] });
   }
 
   /** 自訂指令啟動前，將選擇的模型與 effort 寫入 ~/.dsh-tui 偏好檔，讓 dsh-tui 啟動時直接套用。 */
@@ -800,31 +781,6 @@ export class Controller implements vscode.Disposable {
     }
   }
 
-  /** 等待自訂指令啟動的 agent（例如 dsh-tui 透過 report-agent 回報狀態），並為其設定唯一 agent 名稱。 */
-  private async waitForCustomAgent(paneId: string, presetId: string): Promise<void> {
-    const end = Date.now() + 8000;
-    while (Date.now() < end) {
-      const snap = await this.client.snapshot().catch(() => null);
-      if (snap) {
-        this.snapshot = snap;
-        const pane = snap.panes.find((p) => p.pane_id === paneId);
-        const agent = snap.agents.find((a) => a.pane_id === paneId);
-        const found = pane?.agent ?? agent?.agent;
-        if (found) {
-          const hasName = pane?.name ?? agent?.name;
-          if (!hasName) {
-            const taken = snap.agents.map((a) => a.name ?? '').filter(Boolean);
-            await this.client
-              .request('agent.rename', { target: paneId, name: agentName(presetId, taken) })
-              .catch(() => undefined);
-          }
-          return;
-        }
-      }
-      await sleep(300);
-    }
-  }
-
   /**
    * 送出訊息。模型或 effort 與上次不同時，先送 agent 自己的切換指令。
    * 這與 Claude 及 Codex 的 VS Code 擴充功能相同：選單的設定在下一則訊息生效。
@@ -838,7 +794,7 @@ export class Controller implements vscode.Disposable {
     if (!pane) throw new Error(t("This pane is closed."));
     this.assertPlannerWritable(paneId);
     // Pending/edited/cancelled messages remain queue state; only delivered text becomes a user request.
-    const task = await this.openTask(pane.tab_id).catch(() => undefined);
+    await this.openTask(pane.tab_id).catch(() => undefined);
     this.assertPlannerWritable(paneId);
     const message: QueuedMessage = {
       id: this.nextQueueId++,
@@ -846,35 +802,29 @@ export class Controller implements vscode.Disposable {
       attachments: options.attachments ?? [],
       model: options.model,
       effort: options.effort,
+      target: queueTarget(pane),
     };
-    const busy = pane.agent_status === 'working' || pane.agent_status === 'blocked';
-    // agent 停在提問畫面（例如選了「Type something.」）時，把文字直接打進畫面上的輸入欄。
-    if (options.mode === 'now' && parseDialog(await this.readScreen(paneId).catch(() => '')).length) {
-      this.assertPlannerWritable(paneId);
-      await this.client.request('pane.send_input', { pane_id: paneId, text, keys: ['enter'] });
-      await this.recordDeliveredMessage(task?.id, paneId, text);
-      await this.sendShellLine(paneId, text);
-      this.scheduleRefresh(300);
-      return;
-    }
     const queue = this.queues.get(paneId) ?? [];
-    if (options.mode !== 'now' && (busy || queue.length || this.delivering.has(paneId))) {
-      queue.push(message);
-      this.queues.set(paneId, queue);
+    const mustWait = queue.length > 0 || (!pane.shell && pane.agent_status !== 'idle') || !message.target;
+    this.queues.set(paneId, [...queue, message]);
+    if (this.delivering.has(paneId) || (options.mode !== 'now' && mustWait)) {
       this.refreshQueueCheckpoint(paneId);
       await this.pushTranscript();
       return;
     }
-    if (options.mode === 'now' && busy && (message.model || message.effort)) {
+    if (options.mode === 'now' && (message.model || message.effort) && !['idle', 'done'].includes(pane.agent_status ?? '')) {
+      await this.pushTranscript();
       throw new Error(t("The model or effort cannot be changed while the agent is working. Wait for it to finish, or queue the message."));
     }
-    await this.deliver(paneId, message);
+    await this.deliverQueued(paneId, message, options.mode !== 'now' && !pane.shell);
   }
 
   /** 修改尚未送出的訊息，保留原本的順序、附件與模型設定。 */
   async updateQueued(paneId: string, id: number, text: string): Promise<void> {
+    if (this.delivering.get(paneId) === id) throw new Error(t("A message is already being sent to this terminal."));
     const item = this.queues.get(paneId)?.find((entry) => entry.id === id);
     if (!item) throw new Error(t("This message has already been sent or removed and cannot be edited."));
+    if (item.uncertain) throw new Error(t("Delivery is unconfirmed. Inspect the terminal before sending the message again."));
     const next = text.trim();
     if (!next && !item.attachments.length) throw new Error(t("Enter a message or keep at least one attachment."));
     item.text = next;
@@ -883,6 +833,7 @@ export class Controller implements vscode.Disposable {
   }
 
   removeQueued(paneId: string, id: number): void {
+    if (this.delivering.get(paneId) === id) throw new Error(t("A message is already being sent to this terminal."));
     const queue = this.queues.get(paneId) ?? [];
     this.queues.set(paneId, queue.filter((item) => item.id !== id));
     this.refreshQueueCheckpoint(paneId);
@@ -892,20 +843,9 @@ export class Controller implements vscode.Disposable {
   /** 把佇列中的訊息立刻送出（插入正在進行的回合）。 */
   async insertQueued(paneId: string, id: number): Promise<void> {
     this.assertPlannerWritable(paneId);
-    const queue = this.queues.get(paneId) ?? [];
-    const item = queue.find((entry) => entry.id === id);
+    const item = this.queues.get(paneId)?.find((entry) => entry.id === id);
     if (!item) return;
-    this.queues.set(paneId, queue.filter((entry) => entry.id !== id));
-    try {
-      await this.deliver(paneId, { ...item, model: undefined, effort: undefined });
-    } catch (error) {
-      // Only a locally rejected, definitely unsent message is restored; a transport timeout must not replay it.
-      if ((error as { code?: string }).code === 'planner_read_only') {
-        const remaining = this.queues.get(paneId) ?? [];
-        this.queues.set(paneId, [...remaining, item].sort((a, b) => a.id - b.id));
-      }
-      throw error;
-    }
+    await this.deliverQueued(paneId, item, false, true);
   }
 
   /** agent 回到空閒時送出佇列的第一則。 */
@@ -913,16 +853,11 @@ export class Controller implements vscode.Disposable {
     for (const [paneId, queue] of this.queues) {
       if (!queue.length || this.delivering.has(paneId)) continue;
       const pane = this.pane(paneId);
-      if (!pane) {
-        this.queues.delete(paneId);
-        continue;
-      }
       if (this.plannerReadOnly(paneId)) continue;
-      if (pane.agent && pane.agent_status !== 'idle' && pane.agent_status !== 'done') continue;
-      const item = queue.shift()!;
-      void this.deliver(paneId, item).catch((error) => {
-        if ((error as { code?: string }).code === 'planner_read_only') (this.queues.get(paneId) ?? queue).unshift(item);
-        this.post({ type: 'error', text: describe(error) });
+      const item = queue[0];
+      if (pane?.shell || pane?.agent_status !== 'idle' || item.uncertain || item.autoPaused || !sameQueueTarget(item.target, queueTarget(pane))) continue;
+      void this.deliverQueued(paneId, item, true).catch((error) => {
+        if (!['status_mismatch', 'blocked'].includes((error as { code?: string }).code ?? '')) this.post({ type: 'error', text: describe(error) });
       });
     }
   }
@@ -938,95 +873,88 @@ export class Controller implements vscode.Disposable {
     return `${text}\n\n${refs.join(' ')}`.trim();
   }
 
-  private async deliver(paneId: string, item: QueuedMessage): Promise<void> {
+  private async deliverQueued(paneId: string, item: QueuedMessage, idleOnly: boolean, omitModel = false): Promise<void> {
     this.assertPlannerWritable(paneId);
+    if (item.uncertain) throw new Error(t("Delivery is unconfirmed. Inspect the terminal before sending the message again."));
     const pane = this.pane(paneId);
+    if (!sameQueueTarget(item.target, queueTarget(pane))) throw new Error(t("The terminal session has changed. Copy the message into the current session if you still want to send it."));
+    if (this.delivering.has(paneId)) throw new Error(t("A message is already being sent to this terminal."));
     const root = pane && this.collaboration?.getTaskForTab(pane.tab_id)?.checkoutPath;
-    this.delivering.add(paneId);
+    this.delivering.set(paneId, item.id);
     try {
-      await this.deliverNow(paneId, this.withAttachments(item.text, item.attachments, root ?? pane?.foreground_cwd ?? pane?.cwd), item.model, item.effort);
+      await this.deliverNow(
+        paneId, this.withAttachments(item.text, item.attachments, root ?? pane?.foreground_cwd ?? pane?.cwd),
+        omitModel ? undefined : item.model, omitModel ? undefined : item.effort, { ...item.target, idleOnly },
+      );
+      const queue = this.queues.get(paneId) ?? [];
+      this.queues.set(paneId, queue.filter((queued) => queued.id !== item.id));
+    } catch (error) {
+      const code = (error as { code?: string }).code ?? '';
+      if (error instanceof HerdrError && error.outcomeUnknown) {
+        item.uncertain = true;
+        throw new Error(t("Delivery is unconfirmed. Inspect the terminal before sending the message again."));
+      }
+      if (!['status_mismatch', 'blocked', 'planner_read_only'].includes(code)) item.autoPaused = true;
+      throw error;
     } finally {
       this.delivering.delete(paneId);
       this.scheduleRefresh(300);
+      this.refreshQueueCheckpoint(paneId);
+      void this.pushTranscript().catch(() => undefined);
     }
   }
 
-  private async deliverNow(paneId: string, text: string, model?: string, effort?: string): Promise<void> {
+  private async deliverNow(
+    paneId: string, text: string, model?: string, effort?: string,
+    options: Partial<QueueTarget> & { idleOnly?: boolean } = {},
+  ): Promise<void> {
     this.assertPlannerWritable(paneId);
     const pane = this.pane(paneId);
     if (!pane) throw new Error(t("This pane is closed."));
     const task = this.collaboration?.getTaskForTab(pane.tab_id);
+    const confirmation = pane.agent ? parseDialog(await this.readScreen(paneId).catch(() => '')) : [];
+    if (confirmation.length) {
+      throw Object.assign(new Error(t("Use the confirmation options or open this terminal in Herdr to respond.")), { code: 'blocked' });
+    }
     const memory = this.paneMemory()[paneId];
     const preset =
       this.presets().find((item) => item.id === memory?.presetId) ?? presetForKind(this.presets(), pane.agent);
     const next: PaneMemory = { presetId: preset?.id ?? memory?.presetId ?? '', model: memory?.model, effort: memory?.effort };
 
-    if (!pane.agent) {
-      // herdr 沒有辨識出 agent（例如自訂指令），直接把文字送進終端機。
-      await this.client.request('pane.send_input', { pane_id: paneId, text, keys: ['enter'] });
-      await this.recordDeliveredMessage(task?.id, paneId, text);
-      await this.sendShellLine(paneId, text);
-      return;
-    }
-    if (preset?.switchStyle === 'codex-menu' && (model || effort)) {
+    if (pane.agent && preset?.switchStyle === 'codex-menu' && ((model && model !== memory?.model) || (effort && effort !== memory?.effort))) {
       const current = await this.transcripts.read(pane).catch(() => null);
       const nextModel = model ?? current?.model ?? memory?.model;
       const nextEffort = effort ?? current?.effort ?? memory?.effort;
       if (!nextModel || !nextEffort) throw new Error(t("The current Codex model or effort could not be determined. Select both before sending."));
-      await this.codexSwitch(paneId, nextModel, nextEffort);
+      await this.codexSwitch(paneId, nextModel, nextEffort, options);
       next.model = nextModel;
       next.effort = nextEffort;
       model = effort = undefined;
     }
-    if (preset && model && model !== memory?.model) {
+    if (pane.agent && preset && model && model !== memory?.model) {
       const command = switchCommand(preset.switchModel, 'model', model);
       if (command) {
-        await this.prompt(paneId, command);
+        await this.prompt(paneId, command, options);
         next.model = model;
       }
     }
-    if (preset && effort && effort !== memory?.effort) {
+    if (pane.agent && preset && effort && effort !== memory?.effort) {
       const command = switchCommand(preset.switchEffort, 'effort', effort);
       if (command) {
-        await this.prompt(paneId, command);
+        await this.prompt(paneId, command, options);
         next.effort = effort;
       }
     }
     if (next.presetId) await this.rememberPane(paneId, next);
     this.assertPlannerWritable(paneId);
-    await this.sendAgentPrompt(paneId, text);
+    await this.client.send(paneId, text, options);
     await this.recordDeliveredMessage(task?.id, paneId, text);
     this.scheduleRefresh(300);
   }
 
-  /** 送出文字給已辨識的 agent；若該 agent 尚未命名（例如自訂指令透過 report-agent 回報），先自動命名，失敗則退回直接寫入 pane。 */
-  private async sendAgentPrompt(paneId: string, text: string): Promise<void> {
-    const pane = this.pane(paneId);
-    if (pane?.agent && !pane.name) {
-      const taken = (this.snapshot?.agents ?? []).map((a) => a.name ?? '').filter(Boolean);
-      const base = this.paneMemory()[paneId]?.presetId || pane.agent;
-      await this.client
-        .request('agent.rename', { target: paneId, name: agentName(base, taken) })
-        .catch(() => undefined);
-    }
-    try {
-      await this.client.request('agent.prompt', { target: paneId, text });
-    } catch (error) {
-      if (error instanceof HerdrError || /not an active named agent/i.test(describe(error))) {
-        await this.sendShellLine(paneId, text);
-        return;
-      }
-      throw error;
-    }
-  }
-
-  /** 送出斜線指令並等待 agent 回到可輸入狀態。 */
-  private async prompt(paneId: string, text: string): Promise<void> {
+  private async prompt(paneId: string, text: string, options: Partial<QueueTarget> & { idleOnly?: boolean }): Promise<void> {
     this.assertPlannerWritable(paneId);
-    await this.sendAgentPrompt(paneId, text);
-    await this.client
-      .request('agent.wait', { target: paneId, until: ['idle', 'done', 'blocked'], timeout_ms: 8000 }, 10000)
-      .catch(() => undefined);
+    await this.client.send(paneId, text, options);
     await sleep(300);
   }
 
@@ -1037,16 +965,13 @@ export class Controller implements vscode.Disposable {
   }
 
   async sendKeys(paneId: string, keys: string[]): Promise<void> {
-    const pane = this.pane(paneId);
-    if (pane?.agent && pane.name) await this.client.request('agent.send_keys', { target: paneId, keys });
-    else await this.client.request('pane.send_keys', { pane_id: paneId, keys });
+    await this.client.keys(paneId, keys, queueTarget(this.pane(paneId)));
     await sleep(250);
     await this.pushTranscript();
   }
 
   private async readScreen(paneId: string): Promise<string> {
-    const result = await this.client.request<any>('pane.read', { pane_id: paneId, source: 'visible', strip_ansi: true });
-    return String(result?.read?.text ?? '').replace(/\s+$/, '');
+    return (await this.client.readScreen(paneId)).trimEnd();
   }
 
   /** 等待畫面切換到指定的選單。 */
@@ -1061,14 +986,15 @@ export class Controller implements vscode.Disposable {
   }
 
   /** 用方向鍵把反白移到目標選項。只用方向鍵，因為數字鍵會直接選擇並寫入全域預設值。 */
-  private async highlight(paneId: string, kind: MenuKind, target: string): Promise<boolean> {
+  private async highlight(paneId: string, kind: MenuKind, target: string, identity: Partial<QueueTarget>): Promise<boolean> {
     for (let step = 0; step < 30; step++) {
       const { kind: now, screen } = await this.waitForMenu(paneId, [kind], 1500);
       if (now !== kind) return false;
       const key = nextKey(parseMenu(screen), target);
       if (key === 'found') return true;
       if (key === null) return false;
-      await this.client.request('pane.send_keys', { pane_id: paneId, keys: [key] });
+      this.assertPlannerWritable(paneId);
+      await this.client.keys(paneId, [key], identity);
       await sleep(80);
     }
     return false;
@@ -1078,32 +1004,36 @@ export class Controller implements vscode.Disposable {
    * 在 Codex 的 /model 選單中選擇模型與 effort。最後按 s，只套用到目前 session。
    * 找不到選項時按 Esc 離開選單並回報錯誤。
    */
-  private async codexSwitch(paneId: string, model: string, effort: string): Promise<void> {
+  private async codexSwitch(paneId: string, model: string, effort: string, options: Partial<QueueTarget> & { idleOnly?: boolean }): Promise<void> {
+    const keys = (keys: string[]) => {
+      this.assertPlannerWritable(paneId);
+      return this.client.keys(paneId, keys, options);
+    };
     const fail = async (reason: string): Promise<never> => {
       for (let i = 0; i < 3; i++) {
         if (menuKind(await this.readScreen(paneId)) === 'none') break;
-        await this.client.request('pane.send_keys', { pane_id: paneId, keys: ['esc'] });
+        await keys(['esc']);
         await sleep(200);
       }
       throw new Error(t("Could not change Codex settings: {0}", reason));
     };
-    await this.client.request('agent.prompt', { target: paneId, text: '/model' });
+    await this.client.send(paneId, '/model', options);
     const opened = await this.waitForMenu(paneId, ['model']);
     if (opened.kind !== 'model') return fail(t("The model menu did not appear."));
-    if (!(await this.highlight(paneId, 'model', normalizeLabel(model)))) return fail(t("Model {0} was not found in the menu.", model));
-    await this.client.request('pane.send_keys', { pane_id: paneId, keys: ['enter'] });
+    if (!(await this.highlight(paneId, 'model', normalizeLabel(model), options))) return fail(t("Model {0} was not found in the menu.", model));
+    await keys(['enter']);
     if ((await this.waitForMenu(paneId, ['effort'])).kind !== 'effort') return fail(t("The effort menu did not appear."));
     const label = effortLabel(effort);
     let menu: MenuKind = 'effort';
     if (!parseMenu(await this.readScreen(paneId)).some((option) => option.name === label)) {
       // Max 與 Ultra 在「More reasoning…」子選單內。
-      if (!(await this.highlight(paneId, 'effort', 'more-reasoning'))) return fail(t("Effort {0} was not found in the menu.", effort));
-      await this.client.request('pane.send_keys', { pane_id: paneId, keys: ['enter'] });
+      if (!(await this.highlight(paneId, 'effort', 'more-reasoning', options))) return fail(t("Effort {0} was not found in the menu.", effort));
+      await keys(['enter']);
       if ((await this.waitForMenu(paneId, ['advanced'])).kind !== 'advanced') return fail(t("The advanced effort menu did not appear."));
       menu = 'advanced';
     }
-    if (!(await this.highlight(paneId, menu, label))) return fail(t("Effort {0} was not found in the menu.", effort));
-    await this.client.request('pane.send_keys', { pane_id: paneId, keys: ['s'] });
+    if (!(await this.highlight(paneId, menu, label, options))) return fail(t("Effort {0} was not found in the menu.", effort));
+    await keys(['s']);
     const closed = await this.waitForMenu(paneId, ['none'], 3000);
     if (closed.kind !== 'none') return fail(t("The menu did not close."));
   }
@@ -1114,7 +1044,7 @@ export class Controller implements vscode.Disposable {
     const tab = this.snapshot?.tabs.find((item) => item.tab_id === tabId);
     const label = await vscode.window.showInputBox({ title: t("Rename conversation (tab)"), value: tab?.label ?? '', prompt: t("Enter a new name") });
     if (label === undefined || !label.trim()) return;
-    await this.client.request('tab.rename', { tab_id: tabId, label: label.trim() });
+    await this.client.renameTab(tabId, label.trim());
     await this.refresh();
   }
 
@@ -1124,7 +1054,7 @@ export class Controller implements vscode.Disposable {
     const detail = agents ? t("Closing this tab will also stop its agents ({0}).", agents) : t("The terminals in this tab will also close.");
     const choice = await vscode.window.showWarningMessage(t("Close conversation \"{0}\"?", tab?.label ?? tabId), { modal: true, detail }, t("Close"));
     if (choice !== t("Close")) return;
-    await this.client.request('tab.close', { tab_id: tabId });
+    await this.client.closeTab(tabId);
     await this.collaborationReady;
     if (!this.collaborationError) await this.collaboration.archiveTask(tabId);
     await this.refresh();
@@ -1138,7 +1068,7 @@ export class Controller implements vscode.Disposable {
       prompt: t("Enter a new name. Leave it empty to clear the name."),
     });
     if (label === undefined) return;
-    await this.client.request('pane.rename', { pane_id: paneId, label: label.trim() || null });
+    await this.client.renamePane(paneId, label.trim());
     await this.refresh();
   }
 
@@ -1148,24 +1078,30 @@ export class Controller implements vscode.Disposable {
     const detail = pane?.agent ? t("The agent in this pane will stop.") : t("This terminal will close.");
     const choice = await vscode.window.showWarningMessage(t("Close \"{0}\"?", name), { modal: true, detail }, t("Close"));
     if (choice !== t("Close")) return;
-    await this.client.request('pane.close', { pane_id: paneId });
+    await this.client.closePane(paneId);
     this.queues.delete(paneId);
     await this.refresh();
   }
 
   /** 在確認畫面選擇第 number 個選項：用方向鍵移動再按 Enter。 */
   async chooseOption(paneId: string, number: number): Promise<void> {
+    const identity = queueTarget(this.pane(paneId));
+    if (!identity) throw new Error(t("The agent session could not be verified."));
     for (let step = 0; step < 20; step++) {
       const options = parseDialog(await this.readScreen(paneId));
       const current = options.find((option) => option.highlighted);
       if (!current) throw new Error(t("The confirmation screen has already closed."));
-      if (current.number === number) break;
-      await this.client.request('pane.send_keys', { pane_id: paneId, keys: [number > current.number ? 'down' : 'up'] });
+      if (!options.some((option) => option.number === number)) throw new Error(t("The selected option is no longer available."));
+      if (current.number === number) {
+        await this.client.keys(paneId, ['enter'], identity);
+        await sleep(300);
+        await this.refresh();
+        return;
+      }
+      await this.client.keys(paneId, [number > current.number ? 'down' : 'up'], identity);
       await sleep(80);
     }
-    await this.client.request('pane.send_keys', { pane_id: paneId, keys: ['enter'] });
-    await sleep(300);
-    await this.refresh();
+    throw new Error(t("The selected option is no longer available."));
   }
 
   // ---------- @ 與 / 補全 ----------
@@ -1201,9 +1137,10 @@ export class Controller implements vscode.Disposable {
     const pane = this.pane(paneId);
     if (!pane?.agent) throw new Error(t("There is no agent in this pane."));
     if (pane.agent_status !== 'idle' && pane.agent_status !== 'done') throw new Error(t("Wait until the agent is idle before refreshing its command list."));
+    const identity = queueTarget(pane);
     return this.commands.harvest(pane.agent, {
-      type: (text) => this.client.request('pane.send_text', { pane_id: paneId, text }),
-      keys: (keys) => this.client.request('pane.send_keys', { pane_id: paneId, keys }),
+      type: (text) => this.client.keys(paneId, [text], identity),
+      keys: (keys) => this.client.keys(paneId, keys, identity),
       read: () => this.readScreen(paneId),
     });
   }
@@ -1241,23 +1178,66 @@ export class Controller implements vscode.Disposable {
   }
 
   async interrupt(paneId: string): Promise<void> {
-    const pane = this.pane(paneId);
-    if (pane?.agent && pane.name) await this.client.request('agent.send_keys', { target: paneId, keys: ['esc'] });
-    else await this.client.request('pane.send_keys', { pane_id: paneId, keys: ['ctrl+c'] });
+    await this.client.interrupt(paneId, queueTarget(this.pane(paneId)));
   }
 
   currentState(): ProjectState | null {
     return this.state;
   }
 
-  private requireWorkspace(): ProjectState & { workspaceId: string } {
-    if (!this.state?.workspaceId) throw new Error(t("This project does not have a Herdr workspace yet. Create one first."));
-    return this.state as ProjectState & { workspaceId: string };
+  async exportConversation(paneId: string): Promise<void> {
+    const pane = this.pane(paneId);
+    if (!pane) throw new Error(t("This pane is closed."));
+    const transcript = await this.transcripts.read(pane, true);
+    const lines = transcript.messages
+      .filter((m) => m.role === 'user' || m.role === 'assistant' || m.role === 'tool')
+      .map((m) => {
+        if (m.role === 'user') return `## User\n\n${m.text}`;
+        if (m.role === 'tool') return `- [${m.tool ?? 'tool'}] ${m.text}`;
+        return `## Assistant\n\n${m.text}`;
+      });
+    if (transcript.source === 'terminal') lines.push(...transcript.messages.map((message) => message.text));
+    const doc = await vscode.workspace.openTextDocument({
+      language: 'markdown',
+      content: lines.join('\n\n') || '# Conversation\n',
+    });
+    await vscode.window.showTextDocument(doc, { preview: false });
+  }
+
+  private launchCheckout(tabId?: string | null): string {
+    if (!this.gitRoot) throw new Error(t("No Git project is open."));
+    if (!tabId) return this.selectedWorktreePath();
+    const tab = this.snapshot?.tabs.find((candidate) => candidate.tab_id === tabId);
+    const checkout = this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === tab?.workspace_id)?.cwd;
+    if (!checkout) throw new Error(t("The current task could not be found. Refresh and try again."));
+    return checkout;
   }
 }
 
 function config(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration('herdr');
+}
+
+function runtimeOptions() {
+  const settings = config();
+  const userValue = (name: string) => {
+    const value = settings.inspect<string>(name);
+    return value?.globalValue ?? value?.defaultValue;
+  };
+  return {
+    executable: userValue('coreExecutable'),
+    session: userValue('coreSession'),
+    socket: userValue('coreSocketPath'),
+    appExecutable: userValue('appExecutable'),
+  };
+}
+
+function executableForKind(kind: string | undefined): string | undefined {
+  return AGENT_CATALOG.find((entry) => entry.kind === kind)?.command;
+}
+
+function supportsCollaboration(kind: string | undefined): boolean {
+  return kind === 'claude' || kind === 'codex';
 }
 
 async function findGitRoot(): Promise<string | null> {
@@ -1296,18 +1276,13 @@ function samePath(a: string, b: string): boolean {
   return path.resolve(a) === path.resolve(b);
 }
 
-function isInside(child: string, parent: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function describe(error: unknown): string {
   if (error instanceof HerdrError && error.code === 'connection') {
-    return t("{0}. Make sure Herdr is running (run herdr status in a terminal).", error.message);
+    return t("{0}. Check herdr-core with hc server status.", error.message);
   }
   return error instanceof Error ? error.message : String(error);
 }

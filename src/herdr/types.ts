@@ -1,10 +1,11 @@
-export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
+export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'error' | 'unknown';
 
 export interface AgentSession {
   agent: string;
   kind: 'id' | 'path';
   source: string;
   value: string;
+  transcript_path?: string;
 }
 
 export interface WorkspaceInfo {
@@ -12,6 +13,8 @@ export interface WorkspaceInfo {
   label: string;
   number: number;
   focused: boolean;
+  cwd?: string;
+  desktop?: boolean;
   active_tab_id?: string;
   agent_status?: AgentStatus;
   tab_count?: number;
@@ -30,6 +33,10 @@ export interface TabInfo {
 
 export interface PaneInfo {
   pane_id: string;
+  terminal_id?: string;
+  core_id?: string;
+  instance_id?: string;
+  shell?: boolean;
   tab_id: string;
   workspace_id: string;
   focused: boolean;
@@ -53,6 +60,8 @@ export interface Snapshot {
   tabs: TabInfo[];
   panes: PaneInfo[];
   agents: PaneInfo[];
+  desktop_authoritative?: boolean;
+  desktop_tab_ids?: string[];
   focused_workspace_id?: string;
   focused_tab_id?: string;
   focused_pane_id?: string;

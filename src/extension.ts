@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { SettingsService } from './settings/service';
 import { createSettingsHost } from './settings/vscodeHost';
 import type { SettingsSnapshot } from './settings/types';
+import type { MemoryId } from './memory/types';
 
 let activeProvider: HerdrViewProvider | undefined;
 
@@ -133,6 +134,9 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
         case 'saveTaskMemory':
           await this.taskOperation(message, 'memory', async () => ({ memoryId: await c.saveTaskMemory(message) }));
           break;
+        case 'deleteTaskMemory':
+          await this.taskOperation(message, 'memory', async () => { await c.deleteTaskMemory(message.tabId, message.memoryId); return { memoryId: message.memoryId }; });
+          break;
         case 'prepareHandoff':
           await this.taskOperation(message, 'checkpoint', async () => ({ checkpoint: await c.prepareHandoff(message.tabId) }));
           break;
@@ -144,6 +148,9 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
           break;
         case 'assignPlanner':
           await this.taskOperation(message, 'planner', async () => { await c.assignPlanner(message.tabId, message.paneId); return {}; });
+          break;
+        case 'disableCollaboration':
+          await this.taskOperation(message, 'planner', async () => { await c.disableCollaboration(message.tabId); return {}; });
           break;
         case 'copyCollaborationPrompt':
           await c.copyCollaborationPrompt(message.tabId);
@@ -280,6 +287,9 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
         case 'openSkillFile':
           await vscode.window.showTextDocument(vscode.Uri.file(await this.settings.skillPath(message.skillId)), { preview: false });
           break;
+        case 'exportConversation':
+          await c.exportConversation(message.paneId);
+          break;
       }
     } catch (error) {
       if (message.type === 'updateQueued') {
@@ -303,7 +313,7 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
   private async taskOperation(
     message: { tabId: string; operationId: string },
     kind: Extract<ToWebview, { type: 'taskOperation' }>['kind'],
-    work: () => Promise<{ memoryId?: number; checkpoint?: string }>,
+    work: () => Promise<{ memoryId?: MemoryId; checkpoint?: string }>,
   ): Promise<void> {
     try {
       const result = await work();

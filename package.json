@@ -119,6 +119,12 @@
     "configuration": {
       "title": "herdr",
       "properties": {
+        "herdr.claudeMemEnabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "%herdr.claudeMemEnabled.description%"
+        },
         "herdr.claudeMemUrl": {
           "type": "string",
           "default": "",
@@ -137,7 +143,32 @@
         "herdr.socketPath": {
           "type": "string",
           "default": "",
+          "deprecationMessage": "%herdr.socketPath.description%",
           "description": "%herdr.socketPath.description%"
+        },
+        "herdr.coreExecutable": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "%herdr.coreExecutable.description%"
+        },
+        "herdr.coreSession": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "%herdr.coreSession.description%"
+        },
+        "herdr.coreSocketPath": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "%herdr.coreSocketPath.description%"
+        },
+        "herdr.appExecutable": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "%herdr.appExecutable.description%"
         },
         "herdr.transcriptLines": {
           "type": "number",

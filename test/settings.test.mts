@@ -354,7 +354,9 @@ test('only one integration mutation can be active at a time', async () => {
 test('documentation opening resolves host-known IDs instead of accepting arbitrary URLs', () => {
   const f = fixture();
   assert.equal(f.service.docsUrl('claude'), 'https://code.claude.com/docs/en/setup');
-  assert.equal(f.service.docsUrl('herdr-skill'), 'https://herdr.dev/tui/docs/agent-skill/');
+  assert.equal(f.service.docsUrl('herdr-skill'), 'https://github.com/herdrdev/herdr-core#agents-run-agents');
+  assert.equal(f.service.docsUrl('codex-hooks'), 'https://learn.chatgpt.com/docs/hooks#configure-hooks');
+  assert.equal(f.service.docsUrl('claude-hooks'), 'https://code.claude.com/docs/en/hooks#configuration');
   for (const id of ['https://example.com/collect', 'javascript:alert(1)', 'file:///etc/passwd', '__proto__']) {
     assert.throws(() => f.service.docsUrl(id), /could not be found/);
   }

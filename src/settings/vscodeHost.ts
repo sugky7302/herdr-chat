@@ -4,6 +4,7 @@ import type { AgentPreset } from '../presets';
 import { scanSkills } from '../skills/discovery';
 import type { SettingsHost } from './service';
 import type { SettingsScope } from './types';
+import { t } from '../l10n.ts';
 
 /** Capture the exact configuration object and target so an async save cannot follow a changed worktree. */
 export function createSettingsHost(controller: Controller): SettingsHost {
@@ -20,6 +21,7 @@ export function createSettingsHost(controller: Controller): SettingsHost {
       const presets = scope === 'user' ? inspected?.globalValue ?? inspected?.defaultValue
         : (folderTarget ? inspected?.workspaceFolderValue : undefined) ?? inspected?.workspaceValue ?? inspected?.globalValue ?? inspected?.defaultValue;
       const plain = <T>(value: T): T => value === undefined ? value : JSON.parse(JSON.stringify(value)) as T;
+      const runtime = controller.client.diagnostics;
       return {
         scope, workspaceKey: JSON.stringify([vscode.workspace.workspaceFile?.toString(), resource?.toString(), root]),
         workspaceRoot: root, workspaceAvailable: Boolean(vscode.workspace.workspaceFile || vscode.workspace.workspaceFolders?.length),
@@ -28,14 +30,17 @@ export function createSettingsHost(controller: Controller): SettingsHost {
         projectDefaults: plain(settings.get<Record<string, { model?: string; effort?: string }>>('agentDefaults') ?? {}),
         revisionData: plain(inspected),
         diagnostics: {
-          connected: Boolean(controller.currentState()?.connected), socketPath: controller.client.socketPath,
+          connected: Boolean(runtime?.connected), socketPath: runtime?.socket ?? '',
+          runtime,
           nodePath: settings.get<string>('collaborationNodePath') || 'node',
-          claudeMemUrl: settings.get<string>('claudeMemUrl') || '', trusted: vscode.workspace.isTrusted,
+          claudeMemEnabled: settings.get<boolean>('claudeMemEnabled') === true,
+          claudeMemUrl: settings.get<boolean>('claudeMemEnabled') === true ? settings.get<string>('claudeMemUrl') || '' : '',
+          trusted: vscode.workspace.isTrusted,
         },
         async write(value: AgentPreset[] | undefined) { await settings.update('agentPresets', value, target); },
       };
     },
-    request: (method, params, timeout) => controller.client.request(method, params, timeout),
+    request: async () => { throw new Error(t('Herdr Core sessions use optional agent hooks.')); },
     scanSkills: (root) => { controller.clearCommandCache(); return scanSkills(root); },
   };
 }

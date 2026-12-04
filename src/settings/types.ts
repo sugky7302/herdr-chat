@@ -60,7 +60,16 @@ export interface SettingsSnapshot {
     connected: boolean;
     socketPath: string;
     nodePath: string;
+    claudeMemEnabled?: boolean;
     claudeMemUrl: string;
     trusted: boolean;
+    runtime?: {
+      desktopConnected: boolean;
+      desktopVerified: boolean;
+      coreVersion?: string;
+      executable: string;
+      appExecutable: string;
+      session?: string;
+    };
   };
 }

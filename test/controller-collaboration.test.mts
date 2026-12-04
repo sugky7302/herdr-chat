@@ -6,7 +6,7 @@ import { build } from 'esbuild';
 // Exercise the real Controller methods without starting VS Code, Herdr, or a model.
 const bundle = await build({
   absWorkingDir: fileURLToPath(new URL('..', import.meta.url)),
-  stdin: { contents: 'export { Controller } from "./src/controller.ts"; export { setLocale } from "./src/l10n.ts";', resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'ts' },
+  stdin: { contents: 'export { Controller } from "./src/controller.ts"; export { HerdrError } from "./src/herdr/client.ts"; export { setLocale } from "./src/l10n.ts";', resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'ts' },
   bundle: true, write: false, platform: 'node', format: 'esm', logLevel: 'silent',
   plugins: [{
     name: 'vscode-test-host',
@@ -16,7 +16,7 @@ const bundle = await build({
     },
   }],
 });
-const { Controller, setLocale } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+const { Controller, HerdrError, setLocale } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
 setLocale('zh-tw');
 
 function deferred() {
@@ -28,13 +28,14 @@ function deferred() {
 function pane(paneId = 'planner-a', tabId = 'tab-a', sessionValue = 'session-a') {
   return {
     pane_id: paneId, tab_id: tabId, workspace_id: 'workspace-a', focused: false,
+    terminal_id: 't1', core_id: 'core-a', instance_id: 'instance-a',
     cwd: '/repo/a', agent: 'claude', agent_status: 'idle',
     agent_session: { agent: 'claude', kind: 'id', source: 'native', value: sessionValue },
   };
 }
 
 function task() {
-  const planner = { paneId: 'planner-a', tabId: 'tab-a', harness: 'claude', session: { kind: 'id', source: 'native', value: 'session-a' } };
+  const planner = { paneId: 'planner-a', tabId: 'tab-a', harness: 'claude', terminalId: 't1', coreId: 'core-a', instanceId: 'instance-a', session: { kind: 'id', source: 'native', value: 'session-a' } };
   return {
     id: 'task-a', tabId: 'tab-a', title: 'Auth refactor', repositoryRoot: '/repo', checkoutPath: '/repo/a',
     createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
@@ -46,10 +47,10 @@ function task() {
 function controller() {
   const result = Object.create(Controller.prototype);
   Object.assign(result, {
-    gitRoot: '/repo', collaborationReady: Promise.resolve(), queues: new Map(), delivering: new Set(),
+    gitRoot: '/repo', collaborationReady: Promise.resolve(), queues: new Map(), delivering: new Map(),
     transcriptSnapshots: new Map(), screenPanes: new Set(), nextQueueId: 1,
     memento: { get: (_key: string, fallback: unknown) => fallback },
-    post: () => undefined, scheduleRefresh: () => undefined,
+    post: () => undefined, scheduleRefresh: () => undefined, claudeMemEnabled: () => true,
     readScreen: async () => '',
     state: {
       repoRoot: '/repo', workspaceId: 'workspace-a', worktrees: [{ path: '/repo/a', workspaceId: 'workspace-a', current: true }],
@@ -110,7 +111,7 @@ test('memory save remains bound to the task and checkout that initiated it acros
   c.memoryClient = { save: async (input: unknown) => { savedInput = input; entered.resolve(); await saving.promise; return { id: 17, title: 'Auth rule', text: 'Do not cache credentials' }; } };
   c.collaboration = { addMemoryReference: async (id: string) => { linkedTaskId = id; } };
 
-  const operation = c.saveTaskMemory({ type: 'saveTaskMemory', tabId: 'tab-a', operationId: 'save-a', title: 'Auth rule', text: 'Do not cache credentials' });
+  const operation = c.saveTaskMemory({ type: 'saveTaskMemory', provider: 'claude-mem', tabId: 'tab-a', operationId: 'save-a', title: 'Auth rule', text: 'Do not cache credentials' });
   await entered.promise;
   c.gitRoot = '/other-repo';
   c.state.tabs = [{ tabId: 'tab-b', agents: [] }];
@@ -130,7 +131,7 @@ test('failed Claude-mem writes never create a local success reference', async ()
   c.memoryClient = { save: async () => { throw new Error('Worker unavailable'); } };
   c.collaboration = { addMemoryReference: async () => { references++; } };
 
-  await assert.rejects(c.saveTaskMemory({ type: 'saveTaskMemory', tabId: 'tab-a', operationId: 'save-failed', title: 'Title', text: 'Text' }), /Worker unavailable/);
+  await assert.rejects(c.saveTaskMemory({ type: 'saveTaskMemory', provider: 'claude-mem', tabId: 'tab-a', operationId: 'save-failed', title: 'Title', text: 'Text' }), /Worker unavailable/);
   assert.equal(references, 0);
 });
 
@@ -143,7 +144,7 @@ test('a task cannot save a conversation source from another tab', async () => {
   c.collaboration = { addMemoryReference: async () => undefined };
 
   await assert.rejects(c.saveTaskMemory({
-    type: 'saveTaskMemory', tabId: 'tab-a', operationId: 'wrong-source', title: 'Title', text: 'Text',
+    type: 'saveTaskMemory', provider: 'claude-mem', tabId: 'tab-a', operationId: 'wrong-source', title: 'Title', text: 'Text',
     source: { paneId: 'worker-b', role: 'assistant', messageIndex: 0, text: 'From another task' },
   }));
   assert.equal(writes, 0);
@@ -168,7 +169,7 @@ test('a manually started agent in the same task tab can save a selected message 
   c.memoryClient = { save: async (input: unknown) => { savedInput = input; return { id: 19 }; } };
 
   const id = await c.saveTaskMemory({
-    type: 'saveTaskMemory', tabId: 'tab-a', operationId: 'manual-source', title: 'Expired token behavior', text: 'Keep 401 for expired tokens.',
+    type: 'saveTaskMemory', provider: 'claude-mem', tabId: 'tab-a', operationId: 'manual-source', title: 'Expired token behavior', text: 'Keep 401 for expired tokens.',
     source: { paneId: worker.pane_id, role: 'assistant', messageIndex: 0, text: 'Keep 401 for expired tokens.' },
   });
 
@@ -189,7 +190,7 @@ test('memory source from a replaced native session is rejected before contacting
   c.collaboration = { registerParticipant: async () => undefined, addMemoryReference: async () => undefined };
 
   await assert.rejects(c.saveTaskMemory({
-    type: 'saveTaskMemory', tabId: 'tab-a', operationId: 'old-session', title: 'Title', text: 'Original session message.',
+    type: 'saveTaskMemory', provider: 'claude-mem', tabId: 'tab-a', operationId: 'old-session', title: 'Title', text: 'Original session message.',
     source: { paneId: 'planner-a', role: 'assistant', messageIndex: 0, text: 'Original session message.' },
   }), /session|來源/i);
   assert.equal(writes, 0);
@@ -216,7 +217,7 @@ test('handoff occurring during model settings persistence prevents late delivery
   c.plannerReadOnly = () => retired ? '這個規劃者已交接' : undefined;
   c.presets = () => [{ id: 'claude', kind: 'claude' }];
   c.rememberPane = async () => { entered.resolve(); await remembering.promise; };
-  c.client = { request: async (method: string) => { if (method === 'agent.prompt') sent++; } };
+  c.client = { send: async () => { sent++; } };
   c.collaboration = { getTaskForTab: () => task(), recordUserMessage: async () => undefined };
 
   const sending = c.deliverNow('planner-a', 'Make the next plan');
@@ -242,7 +243,7 @@ test('editing or cancelling an unsent queued message never preserves it as an ex
     recordUserMessage: async () => { records++; },
     prepareCheckpoint: async () => task(),
   };
-  c.client = { request: async () => { nativeSends++; } };
+  c.client = { send: async () => { nativeSends++; } };
 
   await c.send('planner-a', 'Incorrect instruction');
   const queued = c.queues.get('planner-a')[0];
@@ -253,6 +254,69 @@ test('editing or cancelling an unsent queued message never preserves it as an ex
 
   assert.equal(records, 0);
   assert.equal(nativeSends, 0);
+  assert.deepEqual(c.queues.get('planner-a'), []);
+});
+
+test('queued messages wait for core idle and retain their original session identity', async () => {
+  const c = controller();
+  const live = pane();
+  c.snapshot.panes = [live];
+  c.snapshot.agents = [live];
+  c.openTask = async () => task();
+  c.presets = () => [];
+  const sent: any[] = [];
+  c.client = { send: async (...args: any[]) => { sent.push(args); } };
+  live.agent_status = 'working';
+  await c.send('planner-a', 'Queued prompt');
+
+  live.agent_status = 'done';
+  c.drainQueues();
+  assert.equal(sent.length, 0);
+  live.agent_status = 'idle';
+  live.agent_session.value = 'replacement-session';
+  c.drainQueues();
+  assert.equal(sent.length, 0);
+
+  live.agent_session.value = 'session-a';
+  c.drainQueues();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(sent, [[
+    'planner-a', 'Queued prompt',
+    { expectedInstance: 'instance-a', expectedSession: live.agent_session, idleOnly: true },
+  ]]);
+  assert.deepEqual(c.queues.get('planner-a'), []);
+});
+
+test('an uncertain send remains visible and neither the queue nor manual insertion retries it', async () => {
+  const c = controller();
+  c.openTask = async () => task();
+  c.presets = () => [];
+  let sends = 0;
+  c.client = { send: async () => {
+    sends++;
+    throw new HerdrError('timeout', 'Core response was lost', true);
+  } };
+  await assert.rejects(c.send('planner-a', 'Might have reached the agent'), /待確認/);
+  const item = c.queues.get('planner-a')[0];
+  assert.equal(item.uncertain, true);
+  c.drainQueues();
+  await assert.rejects(c.insertQueued('planner-a', item.id), /待確認/);
+  assert.equal(sends, 1);
+});
+
+test('an explicitly sent message reaches a core terminal once when agent status is unavailable', async () => {
+  const c = controller();
+  const live = pane();
+  live.agent_status = 'unknown';
+  c.snapshot.panes = [live];
+  c.snapshot.agents = [live];
+  c.openTask = async () => task();
+  c.presets = () => [];
+  const sent: any[] = [];
+  c.client = { send: async (...args: any[]) => { sent.push(args); } };
+  await c.send('planner-a', 'Manual message', { mode: 'now' });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][2].idleOnly, false);
   assert.deepEqual(c.queues.get('planner-a'), []);
 });
 
@@ -277,8 +341,42 @@ test('a disabled preset blocks manual and automatic creation before any pane is 
   c.presets = () => [{ id: 'claude', label: 'Claude', kind: 'claude', enabled: false }];
   c.collaboration = { getTaskForTab: () => task() };
   let mutations = 0;
-  c.client = { request: async () => { mutations++; } };
+  c.client = { launch: async () => { mutations++; } };
   await assert.rejects(c.newAgent('claude', null), /停用|disabled/);
   await assert.rejects(c.createCollaborationAgent('claude', 'tab-a'), /停用|disabled/);
   assert.equal(mutations, 0);
+});
+
+
+test('memory defaults to local storage even when Claude-mem is available', async () => {
+  const c = controller();
+  let savedInput: any;
+  c.openTask = async () => task();
+  c.memoryClient = { save: async () => { throw new Error('Unexpected external write'); } };
+  c.collaboration = { saveLocalMemory: async (taskId: string, input: unknown) => {
+    savedInput = { taskId, input }; return { id: 'local:9cbfb4ce-659c-4230-aafb-944b20563b80' };
+  } };
+  const id = await c.saveTaskMemory({ type: 'saveTaskMemory', tabId: 'tab-a', operationId: 'local-a', title: 'Rule', text: 'Local content' });
+  assert.match(id, /^local:/);
+  assert.equal(savedInput.taskId, 'task-a');
+  assert.equal(savedInput.input.text, 'Local content');
+});
+
+test('disabled Claude-mem rejects external saves before reading worker settings or creating a task', async () => {
+  const c = controller();
+  c.claudeMemEnabled = () => false;
+  let touched = 0;
+  c.openTask = async () => { touched++; return task(); };
+  c.memoryClient = { save: async () => { touched++; throw new Error('Unexpected worker request'); } };
+  await assert.rejects(c.saveTaskMemory({ type: 'saveTaskMemory', provider: 'claude-mem', tabId: 'tab-a', operationId: 'disabled', title: 'Rule', text: 'Content' }), /Claude-mem/);
+  assert.equal(touched, 0);
+});
+
+test('disabling Claude-mem during source validation prevents the pending external write', async () => {
+  const c = controller();
+  let enabled = true;
+  c.claudeMemEnabled = () => enabled;
+  c.openTask = async () => { enabled = false; return task(); };
+  c.memoryClient = { save: async () => { throw new Error('Unexpected worker request'); } };
+  await assert.rejects(c.saveTaskMemory({ type: 'saveTaskMemory', provider: 'claude-mem', tabId: 'tab-a', operationId: 'disabled-later', title: 'Rule', text: 'Content' }), /Claude-mem/);
 });

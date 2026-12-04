@@ -1,5 +1,6 @@
 import { t } from '../l10n.ts';
 import { randomUUID } from 'node:crypto';
+import { isLocalMemoryId, MemoryProvider, type MemoryId } from '../memory/types.ts';
 import { TaskStore } from './store.ts';
 import { startBridge } from './bridge.ts';
 import type { CollaborationBridge } from './bridge.ts';
@@ -41,6 +42,7 @@ function identity(pane: LivePane): AgentIdentity {
   return {
     paneId: pane.pane_id, tabId: pane.tab_id, harness: pane.agent ?? pane.display_agent ?? 'terminal',
     name: pane.name ?? pane.label ?? undefined, terminalId: pane.terminal_id,
+    coreId: pane.core_id, instanceId: pane.instance_id,
     session: pane.agent_session ? { kind: pane.agent_session.kind, value: pane.agent_session.value, source: pane.agent_session.source } : undefined,
   };
 }
@@ -48,6 +50,8 @@ function identity(pane: LivePane): AgentIdentity {
 function checkIdentity(expected: AgentIdentity, live: LivePane): void {
   const actual = identity(live);
   if (expected.paneId !== actual.paneId || expected.tabId !== actual.tabId || expected.harness !== actual.harness ||
+      expected.coreId !== actual.coreId ||
+      (expected.instanceId && expected.instanceId !== actual.instanceId) ||
       (expected.terminalId && expected.terminalId !== actual.terminalId) ||
       (expected.session && (expected.session.kind !== actual.session?.kind || expected.session.value !== actual.session?.value))) {
     fail('session_changed', systemMessage("This pane's agent or session has changed. Select the agent again; previous requests will not be sent to the new session."));
@@ -56,6 +60,7 @@ function checkIdentity(expected: AgentIdentity, live: LivePane): void {
 
 function addParticipant(task: CollaborationTask, agent: AgentIdentity): boolean {
   const exists = task.participants.some((item) => item.paneId === agent.paneId && item.tabId === agent.tabId && item.harness === agent.harness &&
+    item.coreId === agent.coreId && item.instanceId === agent.instanceId &&
     item.session?.kind === agent.session?.kind && item.session?.value === agent.session?.value &&
     (!item.terminalId || !agent.terminalId || item.terminalId === agent.terminalId));
   if (!exists) task.participants.push(structuredClone(agent));
@@ -70,8 +75,8 @@ function addEvent(task: CollaborationTask, type: CollaborationEvent['type'], tex
     ...(typeof text === 'object' ? { localization: text } : {}), ...extra });
 }
 
-/** herdr 會回報原生 session 編號的 agent。其他 agent（例如 DeepSeek 的 dsh）永遠不會有 session 編號。 */
-const SESSION_AGENTS = new Set(['claude', 'codex', 'agy', 'antigravity']);
+const LEGACY_SESSION_AGENTS = new Set(['claude', 'codex', 'agy', 'antigravity']);
+const CORE_SESSION_AGENTS = new Set(['claude', 'codex']);
 
 /**
  * 沒有 session 編號時的錯誤。
@@ -79,7 +84,7 @@ const SESSION_AGENTS = new Set(['claude', 'codex', 'agy', 'antigravity']);
  */
 function missingSession(live: LivePane, waiting: LocalizedMessage): never {
   const agent = live.agent ?? live.display_agent;
-  if (agent && !SESSION_AGENTS.has(agent)) {
+  if (agent && !(live.core_id ? CORE_SESSION_AGENTS : LEGACY_SESSION_AGENTS).has(agent)) {
     fail('session_unsupported', systemMessage("{0} does not report a native session to herdr, so it cannot join collaboration. Talk to it directly in its pane.", agent));
   }
   return fail('session_unavailable', waiting);
@@ -172,6 +177,20 @@ export class CollaborationService {
     return pane;
   }
 
+  private async bindCoreCaller(input: RpcInput): Promise<RpcInput> {
+    const { caller } = input;
+    if (!caller.coreId && !caller.terminalId) return input;
+    if (!caller.coreId || !caller.terminalId || caller.paneId !== caller.terminalId) {
+      return fail('session_changed', systemMessage("The CLI entry does not match the current native session."));
+    }
+    const { tabId } = this.task(input.taskId);
+    const matches = (await this.options.host.listPanes()).filter((pane) =>
+      pane.tab_id === tabId && pane.core_id === caller.coreId && pane.terminal_id === caller.terminalId,
+    );
+    if (matches.length !== 1) return fail('pane_missing', systemMessage("This agent is outside the task tab, or its pane has closed."));
+    return { ...input, caller: { ...caller, paneId: matches[0].pane_id } };
+  }
+
   private assertActive(task: CollaborationTask): void {
     if (task.status !== 'active') fail('planner_frozen', task.status === 'archived' ? systemMessage('This task is archived.') : systemMessage('Handoff is in progress. The previous planner is paused until the new planner accepts.'));
   }
@@ -188,7 +207,11 @@ export class CollaborationService {
   private checkCallerSession(caller: Caller, live: LivePane): void {
     const sessionValue = live.agent_session?.value;
     if (!sessionValue) missingSession(live, systemMessage("A verifiable native agent session is not available yet. Wait for the agent to be ready."));
-    if (caller.sessionValue && caller.sessionValue !== sessionValue) fail('session_changed', systemMessage("The CLI entry does not match the current native session."));
+    if (
+      caller.coreId !== live.core_id ||
+      (live.core_id && (caller.terminalId !== live.terminal_id || caller.sessionValue !== sessionValue)) ||
+      (caller.sessionValue && caller.sessionValue !== sessionValue)
+    ) fail('session_changed', systemMessage("The CLI entry does not match the current native session."));
   }
 
   private assertAvailable(tasks: CollaborationTask[], live: LivePane): void {
@@ -277,7 +300,10 @@ export class CollaborationService {
     return [
       `You are the planner for Herdr task ${task.id} (tab ${task.tabId}, generation ${task.generation}).`,
       `Goal: ${task.goal ?? task.title}`,
-      `Use this exact CLI entry from your own pane; HERDR_PANE_ID must remain the real caller:`, entry,
+      task.planner.coreId
+        ? 'Use this exact CLI entry inside your own terminal. Keep the real HC_TERMINAL_ID.'
+        : 'Use this exact CLI entry inside your own pane. Keep the real HERDR_PANE_ID.',
+      entry,
       'All commands return JSON. Preserve request IDs. Do not directly impersonate another pane or bypass this bridge to delegate.',
       `${entry} status`,
       `${entry} spawn <preset-id> [--model <model>] [--effort <effort>]`,
@@ -313,7 +339,9 @@ export class CollaborationService {
     });
     if (result.send) {
       try {
-        await this.options.host.prompt(result.task.planner.paneId, this.getCollaborationPrompt(taskId), { wait: false, timeoutMs: 15000 });
+        await this.options.host.prompt(result.task.planner.paneId, this.getCollaborationPrompt(taskId), {
+          wait: false, timeoutMs: 15000, expected: result.task.planner,
+        });
         await this.mutate((tasks) => {
           const task = taskIn(tasks, taskId);
           if (task.generation === result.task.generation) task.plannerDelivery = { status: 'sent', at: now() };
@@ -330,6 +358,25 @@ export class CollaborationService {
       }
     }
     return this.task(taskId);
+  }
+
+  async disablePlanner(taskId: string): Promise<CollaborationTask> {
+    return this.mutate((tasks) => {
+      const task = taskIn(tasks, taskId);
+      if (task.status === 'archived') fail('task_archived', systemMessage("This task is archived."));
+      task.enabled = false;
+      task.status = 'active';
+      task.generation++;
+      delete task.plannerDelivery;
+      for (const handoff of task.handoffs) {
+        if (handoff.status === 'preparing' || handoff.status === 'awaiting_accept') {
+          handoff.status = 'failed';
+          setError(handoff, systemMessage("Collaboration was disabled."));
+        }
+      }
+      addEvent(task, 'state_changed', systemMessage("Disabled collaboration for this task."), { paneId: task.planner.paneId });
+      return task;
+    });
   }
 
   async recordUserMessage(taskId: string, paneId: string, text: string): Promise<void> {
@@ -385,14 +432,46 @@ export class CollaborationService {
     });
   }
 
+  async saveLocalMemory(taskId: string, input: { title: string; text: string; source?: MemoryReference['source'] }): Promise<MemoryReference & { id: string }> {
+    if (!input.title.trim()) throw new Error(t('Enter a memory title.'));
+    if (!input.text.trim()) throw new Error(t('Enter the memory content to save.'));
+    if (input.title.length > 500 || input.text.length > 200_000) throw new Error(t('The memory is too long. Select the passages you want to keep.'));
+    return this.mutate((tasks) => {
+      const task = taskIn(tasks, taskId);
+      if (task.status === 'archived') throw new Error(t('This task is archived. Its memories are read-only.'));
+      const saved = {
+        id: `local:${randomUUID()}`, provider: MemoryProvider.Local,
+        title: input.title.trim(), text: input.text.trim(), project: task.checkoutPath,
+        source: input.source, savedAt: now(),
+      };
+      task.memoryReferences.push(saved);
+      addEvent(task, 'memory_saved', systemMessage('Saved local memory: {0}', saved.title));
+      return saved;
+    });
+  }
+
   async addMemoryReference(taskId: string, reference: Omit<MemoryReference, 'savedAt'>): Promise<void> {
     await this.mutate((tasks) => {
       const task = taskIn(tasks, taskId);
+      if (task.status === 'archived') throw new Error(t('This task is archived. Its memories are read-only.'));
       const index = task.memoryReferences.findIndex((item) => String(item.id) === String(reference.id));
       const saved = { ...reference, savedAt: index >= 0 ? task.memoryReferences[index].savedAt : now() };
       if (index >= 0) task.memoryReferences[index] = saved;
       else task.memoryReferences.push(saved);
       addEvent(task, 'memory_saved', systemMessage('Saved Claude-mem memory #{0}: {1}', reference.id, reference.title ?? ''));
+    });
+  }
+
+  async removeMemoryReference(taskId: string, memoryId: MemoryId): Promise<void> {
+    await this.mutate((tasks) => {
+      const task = taskIn(tasks, taskId);
+      if (task.status === 'archived') throw new Error(t('This task is archived. Its memories are read-only.'));
+      const index = task.memoryReferences.findIndex((item) => String(item.id) === String(memoryId));
+      if (index < 0) return;
+      const [removed] = task.memoryReferences.splice(index, 1);
+      addEvent(task, 'state_changed', isLocalMemoryId(removed.id)
+        ? systemMessage('Removed local memory: {0}', removed.title ?? '')
+        : systemMessage('Removed Claude-mem memory #{0}: {1}', removed.id, removed.title ?? ''));
     });
   }
 
@@ -472,7 +551,9 @@ export class CollaborationService {
       });
       if (!shouldSend) return;
       attempted = true;
-      result = await this.options.host.prompt(request.target.paneId, prompt, { wait: true, timeoutMs: this.options.nativeTimeoutMs ?? 180000 });
+      result = await this.options.host.prompt(request.target.paneId, prompt, {
+        wait: true, timeoutMs: this.options.nativeTimeoutMs ?? 180000, expected: request.target,
+      });
     } catch (error) { deliveryError = error; }
     if (this.disposed) return;
     await this.mutate((tasks) => {
@@ -612,7 +693,7 @@ export class CollaborationService {
         const previous = (await this.options.host.listPanes()).find((pane) => pane.pane_id === frozen.planner.paneId);
         let sameSession = false;
         if (previous) { try { checkIdentity(frozen.planner, previous); sameSession = true; } catch { /* The original session is gone; never pause its replacement. */ } }
-        if (sameSession) await this.options.host.pausePlanner(frozen.planner.paneId);
+        if (sameSession) await this.options.host.pausePlanner(frozen.planner.paneId, frozen.planner);
         else await this.mutate((tasks) => {
           const task = taskIn(tasks, taskId);
           addEvent(task, 'state_changed', systemMessage("The previous planner session no longer exists. The stop operation was skipped to avoid interrupting its replacement in the same pane."), { paneId: frozen.planner.paneId });
@@ -639,7 +720,9 @@ export class CollaborationService {
         'The accept response contains results and messages that arrived after this checkpoint. Read those updates before delegating.',
         this.getCollaborationPrompt(taskId), checkpoint,
       ].join('\n\n');
-      await this.options.host.prompt(paneId, instruction, { wait: false, timeoutMs: 15000 });
+      await this.options.host.prompt(paneId, instruction, {
+        wait: false, timeoutMs: 15000, expected: identity(live),
+      });
     } catch (error) {
       if (!this.disposed) await this.mutate((tasks) => {
         const task = taskIn(tasks, taskId); const current = task.handoffs.find((item) => item.id === handoff.id)!;
@@ -680,6 +763,7 @@ export class CollaborationService {
   /** Public for the private HTTP bridge and deterministic transport tests. */
   async rpc(input: RpcInput): Promise<unknown> {
     if (this.disposed) return fail('service_closed', systemMessage("The collaboration service has stopped."));
+    input = await this.bindCoreCaller(input);
     if (input.command === 'report') return this.report(input);
     if (input.command === 'accept') return this.accept(input);
     const task = this.task(input.taskId); const live = await this.pane(input.caller.paneId, task.tabId);

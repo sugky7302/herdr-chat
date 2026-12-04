@@ -232,6 +232,7 @@ function statusDot(status: string): HTMLElement {
     blocked: t("Awaiting your response"),
     done: t("Native turn ended"),
     idle: t("Idle"),
+    error: t("Agent error"),
     unknown: t("Unknown state"),
     shell: t("Terminal"),
   };
@@ -361,12 +362,20 @@ function renderMain(): HTMLElement {
   // Settings is also the repair/configuration entry point when Herdr is unavailable.
   if (route?.view === 'settings') return settingsView.mount();
   if (!state) return h('main', { class: 'empty' }, h('span', { class: 'spinner' }));
+  if (route?.view === 'archivedTask') {
+    const tab = taskView.archivedTab(route.tabId);
+    return tab ? taskView.mount(tab) : h('main', {}, toolbar(t("Archived history"), { view: 'history' }), h('p', { class: 'muted pad' }, t("Loading this task’s records…")));
+  }
   if (!state.connected || (state.error && !state.repoRoot)) {
+    if (route?.view === 'history' && taskView.archivedTasks().length) return renderHistory();
     return h(
       'main',
       { class: 'empty' },
       h('p', {}, state.error ?? t("Unable to connect to herdr.")),
       h('button', { onclick: () => send({ type: 'refresh' }) }, t("Reconnect")),
+      taskView.archivedTasks().length
+        ? h('button', { class: 'secondary', type: 'button', onclick: () => go({ view: 'history' }) }, t("Archived history"))
+        : null,
     );
   }
   if (!state.workspaceId) {
@@ -382,10 +391,6 @@ function renderMain(): HTMLElement {
       return renderTab(route.tabId);
     case 'pane':
       return renderPane(route.paneId);
-    case 'archivedTask': {
-      const tab = taskView.archivedTab(route.tabId);
-      return tab ? taskView.mount(tab) : h('main', {}, toolbar(t("Archived history"), { view: 'history' }), h('p', { class: 'muted pad' }, t("Loading this task’s records…")));
-    }
     case 'newAgent':
       return renderNewAgent(route.tabId);
     default:
@@ -445,7 +450,12 @@ function renderHistory(): HTMLElement {
     toolbar(
       t("History ({0})", state!.workspaceLabel ?? ''),
       null,
-      h('button', { class: 'secondary small', onclick: () => send({ type: 'newTab' }) }, t("＋ New task")),
+      state!.canCreateDesktopSpace
+        ? h('button', { class: 'secondary small', type: 'button', onclick: () => send({ type: 'createWorkspace' }) }, t("Create desktop space"))
+        : null,
+      state!.connected
+        ? h('button', { class: 'secondary small', onclick: () => send({ type: 'newTab' }) }, t("＋ New task"))
+        : h('button', { class: 'secondary small', type: 'button', onclick: () => send({ type: 'refresh' }) }, t("Reconnect")),
     ),
     tabs.length
       ? h(

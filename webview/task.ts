@@ -2,6 +2,7 @@ import type { AgentView, ChatMessage, FromWebview, ProjectState, TabView, ToWebv
 import type { AgentIdentity, CollaborationRequest, CollaborationTask, RequestStatus } from '../src/collaboration/types';
 import type { ChatHost, ChatView } from './chat';
 import { formatLocalized, getIntlLocale, t } from '../src/l10n.ts';
+import { isLocalMemoryId, isMemoryId, MemoryProvider } from '../src/memory/types';
 
 export type TaskPage = 'chat' | 'collaboration' | 'memory';
 type Target = { paneId: string } | { presetId: string };
@@ -10,6 +11,7 @@ type Operation = Extract<ToWebview, { type: 'taskOperation' }>;
 export interface MemoryDraft {
   title: string;
   text: string;
+  provider?: MemoryProvider;
   source: { paneId: string; messageIndex: number; role: ChatMessage['role']; text: string };
   operationId?: string;
   error?: string;
@@ -110,10 +112,11 @@ export class TaskView {
   private readonly dispatches: Record<string, DispatchDraft> = {};
   private readonly feedbackByTab: Record<string, { text: string; error?: boolean; kind?: 'planner' }> = {};
   private readonly plannerOperations: Record<string, string> = {};
+  private readonly memoryDeletes = new Map<string, string>();
   private readonly answers: Record<string, { text: string; operationId?: string; error?: string }> = {};
 
   constructor(private readonly host: TaskHost, readonly ui: TaskUiState) {
-    // An extension reload cannot tell whether an in-flight save reached Claude-mem.
+    // A reload cannot confirm whether an in-flight save reached its storage destination.
     for (const draft of Object.values(ui.memoryDrafts)) {
       if (draft.operationId) {
         delete draft.operationId;
@@ -314,7 +317,36 @@ export class TaskView {
         },
       }, this.plannerOperations[tab.tabId] ? t("Enabling…") : selected ? t("Use {0} as planner", paneName(selected)) : t("Add an agent first")));
     } else {
-      plannerRow.append(h('button', { class: 'secondary small', disabled: delivery?.status === 'sending' && !pending, onclick: () => this.openHandoff() }, pending ? t("View handoff") : t("Hand off planner")));
+      plannerRow.append(
+        h(
+          'div',
+          { class: 'task-planner-actions' },
+          h(
+            'button',
+            {
+              class: 'secondary small',
+              disabled: (delivery?.status === 'sending' && !pending) || Boolean(this.plannerOperations[tab.tabId]),
+              onclick: () => this.openHandoff(),
+            },
+            pending ? t("View handoff") : t("Hand off planner"),
+          ),
+          h(
+            'button',
+            {
+              class: 'link small task-disable-collaboration',
+              disabled: Boolean(this.plannerOperations[tab.tabId]),
+              onclick: () => {
+                const operationId = this.operationId();
+                this.plannerOperations[tab.tabId] = operationId;
+                if (this.handoffs[tab.tabId]) this.handoffs[tab.tabId].open = false;
+                this.host.send({ type: 'disableCollaboration', tabId: tab.tabId, operationId });
+                this.refreshCurrent();
+              },
+            },
+            this.plannerOperations[tab.tabId] ? t("Disabling…") : t("Disable collaboration"),
+          ),
+        ),
+      );
     }
     this.heading!.replaceChildren(toolbar, plannerRow);
     if (pending) {
@@ -369,7 +401,7 @@ export class TaskView {
   private renderAgentList(): HTMLElement {
     const { h } = this.host;
     const task = this.task();
-    const labels: Record<string, string> = { working: t("Running"), blocked: t("Awaiting action"), idle: t("Idle"), done: t("Native turn ended"), unknown: t("Unknown state"), shell: t("Terminal") };
+    const labels: Record<string, string> = { working: t("Running"), blocked: t("Awaiting action"), idle: t("Idle"), done: t("Native turn ended"), error: t("Agent error"), unknown: t("Unknown state"), shell: t("Terminal") };
     const agents = this.tab!.agents;
     return h('div', { class: 'task-agent-list' },
       agents.length ? h('ul', { class: 'list task-agents', 'aria-label': t("Switch conversation agent") },
@@ -381,7 +413,7 @@ export class TaskView {
           const statusText = labels[agent.status] ?? agent.status;
           return h('li', { class: 'row-wrap' },
             h('button', {
-              class: `row task-agent ${agent.focused ? 'active' : ''}`, 'data-agent-pane': agent.paneId,
+              class: 'row task-agent', 'data-agent-pane': agent.paneId,
               title: `${paneName(agent)} · ${agent.paneId}`, onclick: () => this.host.openAgent(agent.paneId),
             },
             h('span', { class: `status status-${agent.status}`, title: statusText, role: 'img', 'aria-label': statusText }),
@@ -420,7 +452,12 @@ export class TaskView {
     const { h } = this.host;
     const tab = this.tab!;
     const draft = this.task()?.status === 'archived' ? undefined : this.ui.memoryDrafts[tab.tabId];
-    const key = draft ? JSON.stringify([tab.tabId, draft.source, draft.operationId, draft.error]) : '';
+    const claudeMemEnabled = this.host.state()?.claudeMemEnabled === true;
+    if (draft?.provider === MemoryProvider.ClaudeMem && !claudeMemEnabled && !draft.operationId) {
+      draft.provider = MemoryProvider.Local;
+      this.host.persist();
+    }
+    const key = draft ? JSON.stringify([tab.tabId, draft.source, draft.operationId, draft.error, draft.provider, claudeMemEnabled]) : '';
     if (key === this.memoryKey) return;
     this.memoryKey = key;
     this.memorySlot!.replaceChildren();
@@ -434,11 +471,27 @@ export class TaskView {
     const text = bind('text', h('textarea', { id: 'task-memory-text', rows: 5, 'aria-label': t("Memory content"), disabled: Boolean(draft.operationId) }));
     const project = this.task()?.checkoutPath ?? this.host.state()?.worktrees.find((item) => item.current)?.path ?? this.host.state()?.repoRoot ?? '';
     const sourceAgent = tab.agents.find((agent) => agent.paneId === draft.source.paneId);
+    const destination = claudeMemEnabled ? h('fieldset', { class: 'task-memory-destination', disabled: Boolean(draft.operationId) },
+      h('legend', {}, t('Save destination')),
+      ...([MemoryProvider.Local, MemoryProvider.ClaudeMem] as const).map((provider) => {
+        const id = `task-memory-${provider}`;
+        const input = h('input', {
+          type: 'radio', id, name: 'memory-destination', value: provider,
+          checked: (draft.provider ?? MemoryProvider.Local) === provider,
+          onchange: () => {
+            if (!input.checked) return;
+            draft.provider = provider; this.host.persist(); this.refreshCurrent();
+            this.memorySlot?.querySelector<HTMLInputElement>(`#${id}`)?.focus();
+          },
+        });
+        return h('label', { for: id }, input, provider === MemoryProvider.Local ? t('Local storage') : 'Claude-mem');
+      })) : null;
     this.memorySlot!.append(h('section', { class: 'task-memory-editor', 'aria-label': t("Save as memory") },
       h('div', { class: 'task-section-title' }, h('strong', {}, t("Save as memory")), h('button', {
         class: 'link', disabled: Boolean(draft.operationId), onclick: () => { delete this.ui.memoryDrafts[tab.tabId]; this.host.persist(); this.refreshCurrent(); },
       }, t("Cancel"))),
-      h('label', {}, t("Title"), title), h('label', {}, t("Content"), text),
+      h('label', { for: 'task-memory-title' }, t("Title"), title), h('label', { for: 'task-memory-text' }, t("Content"), text),
+      destination,
       h('div', { class: 'task-provenance' }, h('span', {}, t("Project: {0}", project)), h('span', {}, t("Source: {0} · {1} · message {2}", this.host.title(tab), sourceAgent ? paneName(sourceAgent) : draft.source.paneId, draft.source.messageIndex + 1))),
       draft.error ? h('div', { class: 'task-inline-error', role: 'alert' }, draft.error) : null,
       h('button', {
@@ -446,10 +499,10 @@ export class TaskView {
           if (!draft.title.trim() || !draft.text.trim()) { draft.error = t("Enter a title and content."); this.refreshCurrent(); return; }
           draft.operationId = this.operationId(); delete draft.error;
           this.host.persist();
-          this.host.send({ type: 'saveTaskMemory', tabId: tab.tabId, operationId: draft.operationId, title: draft.title.trim(), text: draft.text.trim(), source: draft.source });
+          this.host.send({ type: 'saveTaskMemory', tabId: tab.tabId, operationId: draft.operationId, title: draft.title.trim(), text: draft.text.trim(), provider: draft.provider ?? MemoryProvider.Local, source: draft.source });
           this.refreshCurrent();
         },
-      }, draft.operationId ? t("Saving memory…") : t("Save to Claude-mem"))));
+      }, draft.operationId ? t("Saving memory…") : draft.provider === MemoryProvider.ClaudeMem ? t("Save to Claude-mem") : t('Save locally'))));
   }
 
   private choices(): { value: string; label: string }[] {
@@ -618,37 +671,77 @@ export class TaskView {
 
   private renderMemories(): void {
     const { h } = this.host;
-    const references = this.task()?.memoryReferences ?? [];
-    const key = JSON.stringify(references);
+    const task = this.task();
+    const tab = this.tab!;
+    const archived = task?.status === 'archived';
+    const references = task?.memoryReferences ?? [];
+    const key = JSON.stringify([archived, references]);
     if (this.recordsKey === key) return;
     this.recordsKey = key;
-    this.content!.replaceChildren(h('p', { class: 'muted pad' }, t("Memories saved from conversations remain linked to this task with their actual Claude-mem record IDs.")));
-    if (!references.length) this.content!.append(h('p', { class: 'muted pad' }, t("No memories saved for this task yet.")));
+    this.content!.replaceChildren(h('p', { class: 'muted pad' }, t('Saved content stays with this task. New memories use local storage by default.')));
+    if (!references.length) {
+      this.content!.append(h('p', { class: 'muted pad' }, t("No memories saved for this task yet.")));
+      return;
+    }
+    const list = h('div', { class: 'task-memory-list' });
     for (const memory of references) {
-      const item = h('article', { class: 'task-memory-reference', 'data-memory-id': String(memory.id) },
-        h('strong', {}, memory.title || t("Memory #{0}", memory.id)), h('span', { class: 'task-memory-id' }, `Claude-mem #${memory.id}`));
+      const heading = h(
+        'div',
+        { class: 'task-memory-heading' },
+        h('div', { class: 'task-memory-title-wrap' },
+          h('strong', { class: 'task-memory-title' }, memory.title || t("Memory #{0}", memory.id)),
+          h('span', { class: 'task-memory-id' }, isLocalMemoryId(memory.id) ? t('Local memory') : `Claude-mem #${memory.id}`),
+        ),
+        !archived
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'icon-button task-delete-memory',
+                title: t("Delete memory"),
+                'aria-label': t("Delete memory #{0}", memory.id),
+                onclick: () => {
+                  const operationId = this.operationId();
+                  this.memoryDeletes.set(operationId, tab.tabId);
+                  this.host.send({ type: 'deleteTaskMemory', tabId: tab.tabId, operationId, memoryId: memory.id });
+                },
+              },
+              this.host.icon('trash'),
+            )
+          : null,
+      );
+      const item = h('article', { class: 'task-memory-reference', 'data-memory-id': String(memory.id) }, heading);
       if (memory.text) item.append(h('p', { class: 'task-memory-text' }, memory.text));
-      if (memory.project) item.append(h('div', { class: 'muted' }, t("Project: {0}", memory.project)));
+      const meta = h('div', { class: 'task-memory-meta' });
+      if (memory.project) meta.append(h('span', { class: 'muted' }, t("Project: {0}", memory.project)));
       if (memory.source) {
         const source = memory.source;
-        const agent = this.task()?.participants.find((candidate) => candidate.paneId === source.paneId);
-        item.append(h('div', { class: 'muted' }, source.messageIndex === undefined ? t("Source: {0}", agent ? identityName(agent) : source.paneId || t("This task")) : t("Source: {0} · message {1}", agent ? identityName(agent) : source.paneId || t("This task"), source.messageIndex + 1)));
+        const agent = task?.participants.find((candidate) => candidate.paneId === source.paneId);
+        meta.append(h('span', { class: 'muted' }, source.messageIndex === undefined ? t("Source: {0}", agent ? identityName(agent) : source.paneId || t("This task")) : t("Source: {0} · message {1}", agent ? identityName(agent) : source.paneId || t("This task"), source.messageIndex + 1)));
       }
-      item.append(h('time', { dateTime: memory.savedAt }, timeLabel(memory.savedAt)));
-      this.content!.append(item);
+      meta.append(h('time', { dateTime: memory.savedAt }, timeLabel(memory.savedAt)));
+      item.append(meta);
+      list.append(item);
     }
+    this.content!.append(list);
   }
 
   finishOperation(result: Operation): void {
     const tabId = result.tabId;
     if (result.kind === 'memory') {
+      if (this.memoryDeletes.get(result.operationId) === tabId) {
+        this.memoryDeletes.delete(result.operationId);
+        this.feedbackByTab[tabId] = result.error ? { text: result.error, error: true } : { text: t('Memory removed from this task.') };
+        this.refreshCurrent();
+        return;
+      }
       const draft = this.ui.memoryDrafts[tabId];
       if (!draft || draft.operationId !== result.operationId) return;
       delete draft.operationId;
-      if (result.error || !Number.isInteger(result.memoryId) || (result.memoryId ?? 0) <= 0) draft.error = result.error || t("No memory ID has been received from Claude-mem. Your draft is preserved.");
+      if (result.error || !isMemoryId(result.memoryId)) draft.error = result.error || t('No saved memory ID has been received. Your draft is preserved.');
       else {
         delete this.ui.memoryDrafts[tabId];
-        this.feedbackByTab[tabId] = { text: t("Saved to Claude-mem · memory #{0}", result.memoryId) };
+        this.feedbackByTab[tabId] = { text: isLocalMemoryId(result.memoryId) ? t('Saved locally') : t("Saved to Claude-mem · memory #{0}", result.memoryId!) };
       }
       this.host.persist();
     } else if (result.kind === 'checkpoint' || result.kind === 'handoff') {

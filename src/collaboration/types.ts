@@ -1,4 +1,5 @@
 import type { PaneInfo } from '../herdr/types';
+import type { MemoryId, MemoryProvider } from '../memory/types';
 
 export type CollaborationRole = 'planner' | 'worker';
 export type RequestStatus = 'sending' | 'running' | 'awaiting_report' | 'needs_input' | 'completed' | 'failed' | 'wait_expired';
@@ -17,6 +18,8 @@ export interface AgentIdentity {
   harness: string;
   name?: string;
   terminalId?: string;
+  coreId?: string;
+  instanceId?: string;
   session?: { kind: 'id' | 'path'; value: string; source: string };
 }
 
@@ -89,7 +92,9 @@ export interface CollaborationTask {
 }
 
 export interface MemoryReference {
-  id: number | string;
+  id: MemoryId;
+  /** Missing on older records, which refer to Claude-mem. */
+  provider?: MemoryProvider;
   title?: string;
   text?: string;
   project?: string;
@@ -114,12 +119,12 @@ export interface CollaborationHost {
   listPanes(): Promise<LivePane[]>;
   /** Configured native-agent presets that the planner may actually spawn. */
   listPresets?(): CollaborationPreset[];
-  /** The host routes to agent.prompt with native wait options when supplied. */
-  prompt(paneId: string, text: string, options?: { wait: boolean; timeoutMs: number }): Promise<{ agent?: { agent_status?: string } } | void>;
+  /** The host rechecks the original agent session immediately before prompt delivery. */
+  prompt(paneId: string, text: string, options?: { wait: boolean; timeoutMs: number; expected?: AgentIdentity }): Promise<{ agent?: { agent_status?: string } } | void>;
   /** Create inside this existing tab, preserving the user's focused pane. */
   createAgent(presetId: string, tabId: string, model?: string, effort?: string): Promise<string>;
   /** Stop only the old planner's active turn, preserving its session and all workers. */
-  pausePlanner?(paneId: string): Promise<void>;
+  pausePlanner?(paneId: string, expected?: AgentIdentity): Promise<void>;
   /** Return available original conversation text, without requiring an LLM summary. */
   captureCheckpoint(task: CollaborationTask): Promise<string>;
   publish(tasks: CollaborationTask[]): void;
@@ -144,6 +149,8 @@ export interface EnsureTaskInput {
 
 export interface Caller {
   paneId: string;
+  terminalId?: string;
+  coreId?: string;
   generation: number;
   sessionValue?: string;
 }

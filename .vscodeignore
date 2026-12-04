@@ -5,3 +5,7 @@ node_modules/**
 esbuild.mjs
 tsconfig.json
 **/*.map
+docs/**
+!docs/repository/herdr-core-migration/SESSION-HOOKS.md
+.github/skills/**
+.code-review-graph/**

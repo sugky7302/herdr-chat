@@ -114,7 +114,7 @@ export class SettingsService {
   async load(scope: SettingsScope): Promise<SettingsSnapshot> {
     const config = this.host.read(scopeValue(scope));
     const [integrations, skills] = await Promise.allSettled([
-      this.host.request('integration.list', {}, 5_000).then(parseIntegrations),
+      config.diagnostics.runtime ? Promise.resolve([]) : this.host.request('integration.list', {}, 5_000).then(parseIntegrations),
       this.host.scanSkills(config.workspaceRoot),
     ]);
     // Open-file messages only resolve IDs from host-discovered files, never arbitrary webview paths.
@@ -158,6 +158,7 @@ export class SettingsService {
     scopeValue(scope);
     if (!INTEGRATION_TARGETS.has(target) || !['install', 'uninstall'].includes(action)) throw new Error(t('Unsupported Herdr integration action.'));
     const connection = this.host.read(scope).diagnostics;
+    if (connection.runtime) throw new Error(t('Herdr Core sessions use optional agent hooks.'));
     if (!connection.trusted) throw new Error(t('Trust this workspace before changing Herdr integrations.'));
     if (this.integrating) throw new Error(t('Another Herdr integration operation is in progress.'));
     this.integrating = true;
@@ -187,7 +188,9 @@ export class SettingsService {
   }
 
   docsUrl(id: string): string {
-    if (id === 'herdr-skill') return 'https://herdr.dev/tui/docs/agent-skill/';
+    if (id === 'herdr-skill') return 'https://github.com/herdrdev/herdr-core#agents-run-agents';
+    if (id === 'claude-hooks') return 'https://code.claude.com/docs/en/hooks#configuration';
+    if (id === 'codex-hooks') return 'https://learn.chatgpt.com/docs/hooks#configure-hooks';
     const entry = AGENT_CATALOG.find((item) => item.id === id);
     if (!entry) throw new Error(t('This documentation entry could not be found.'));
     return entry.docsUrl;

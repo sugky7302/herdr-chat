@@ -77,6 +77,30 @@ test('native done does not complete work; explicit reports are session-pinned an
   await assert.rejects(f.report(request.id, 'completed', 'Different evidence.'), { code: 'report_conflict' });
 });
 
+test('Core 呼叫者以核心與終端機比對，並且必須持有同一個 session', async (t) => {
+  const f = await fixture(t);
+  const [planner, worker] = ['t1', 't2'].map((id) => ({
+    ...pane(`core-a:${id}`, 'codex'), tab_id: 'core-a:tab', core_id: 'core-a', terminal_id: id, instance_id: `program-${id}`,
+  }));
+  f.panes.push(planner, worker);
+  const task = await f.service.ensureTask({
+    tabId: planner.tab_id, title: 'Core task', repositoryRoot: '/repo', checkoutPath: '/repo/work', plannerPaneId: planner.pane_id,
+  });
+  await f.service.enablePlanner(task.id);
+  const caller = { paneId: 't1', terminalId: 't1', coreId: 'core-a', generation: 1, sessionValue: planner.agent_session!.value };
+  const status = { command: 'status' as const, taskId: task.id, caller, args: {} };
+  const parsed = parseCli(['--connection', f.service.connectionFile, '--task', task.id, '--generation', '1', 'status'], {
+    HERDR_PANE_ID: 'legacy', HC_TERMINAL_ID: 't1',
+  });
+  assert.equal(parsed.input.caller.terminalId, 't1');
+  assert.equal((await f.service.rpc(status) as { task: CollaborationTask }).task.id, task.id);
+  await assert.rejects(f.service.rpc({ ...status, caller: { ...caller, coreId: 'core-b' } }), { code: 'pane_missing' });
+  await assert.rejects(f.service.rpc({ ...status, caller: { ...caller, sessionValue: 'wrong-session' } }), { code: 'session_changed' });
+  await assert.rejects(f.service.rpc({ ...status, caller: { paneId: planner.pane_id, generation: 1 } }), { code: 'session_changed' });
+  planner.instance_id = 'recovered-program';
+  await assert.rejects(f.service.rpc(status), { code: 'session_changed' });
+});
+
 test('native timeout retains worker reservation and request ID; late reports complete without redispatch', async (t) => {
   let dispatches = 0;
   const f = await fixture(t, { prompt: async (_pane, _text, options) => {
