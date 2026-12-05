@@ -84,6 +84,8 @@ export interface ChatMessage {
   toolInputTruncated?: boolean;
   /** 工具輸出（tool result，預設摺疊、可展開）。 */
   toolResult?: string;
+  /** toolResult 過大被截斷時為 true。 */
+  toolResultTruncated?: boolean;
   /** 結構化 unified diff。 */
   diff?: { path: string; hunks: string };
 }

@@ -826,7 +826,21 @@ export class ChatView {
       ctx.working,
       block.userTs,
       batches.map((b) => [b.groupKey, b.open, b.isTurnLast]),
-      items.map((item) => [messageKey(item.message, item.index), item.message.role, item.message.tool, item.message.text, item.message.timestamp, item.message.endTimestamp, item.index]),
+      items.map((item) => [
+        messageKey(item.message, item.index),
+        item.message.role,
+        item.message.tool,
+        item.message.text,
+        item.message.toolInput,
+        item.message.toolInputTruncated,
+        item.message.toolResult,
+        item.message.toolResultTruncated,
+        item.message.diff?.path,
+        item.message.diff?.hunks,
+        item.message.timestamp,
+        item.message.endTimestamp,
+        item.index,
+      ]),
     ]);
     if (prev && prev.kind === 'assistantTurn' && prev.hasTools && prev.sig === sig) {
       return prev;
@@ -862,7 +876,19 @@ export class ChatView {
       batches.map((b) => [b.groupKey, b.open, b.isTurnLast]),
       items.slice(0, lastToolIdx + 1)
         .filter((item) => item.message.role !== 'terminal')
-        .map((item) => [messageKey(item.message, item.index), item.message.role, item.message.tool, item.message.text, item.index]),
+        .map((item) => [
+          messageKey(item.message, item.index),
+          item.message.role,
+          item.message.tool,
+          item.message.text,
+          item.message.toolInput,
+          item.message.toolInputTruncated,
+          item.message.toolResult,
+          item.message.toolResultTruncated,
+          item.message.diff?.path,
+          item.message.diff?.hunks,
+          item.index,
+        ]),
     ]);
     const outerSummarySig = JSON.stringify([isTurnActive, headerLabel]);
     const outerItems: TurnItem[] = [
@@ -883,7 +909,16 @@ export class ChatView {
         usedCmdKeys.add(batch.groupKey);
         const active = ctx.working && batch.isTurnLast;
         const label = commandGroupLabel(batch.tools.map((item) => item.message));
-        const listSig = JSON.stringify(batch.tools.map((item) => [item.message.tool, item.message.text]));
+        const listSig = JSON.stringify(batch.tools.map((item) => [
+          item.message.tool,
+          item.message.text,
+          item.message.toolInput,
+          item.message.toolInputTruncated,
+          item.message.toolResult,
+          item.message.toolResultTruncated,
+          item.message.diff?.path,
+          item.message.diff?.hunks,
+        ]));
         const summarySig = JSON.stringify([active, label, groupIconName(batch.tools.map((item) => item.message.tool))]);
         const existingGroup = cmdGroups.get(batch.groupKey);
         if (existingGroup && existingGroup.listSig === listSig) {
@@ -934,6 +969,9 @@ export class ChatView {
               h('div', { class: 'tool-result' },
                 h('div', { class: 'tool-result-label' }, t("Result")),
                 body,
+                item.message.toolResultTruncated
+                  ? h('div', { class: 'tool-truncated' }, t("Truncated — open the terminal to see the full output"))
+                  : null,
               ),
             );
           }

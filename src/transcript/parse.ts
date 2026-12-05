@@ -23,6 +23,12 @@ const MAX_MESSAGES = 300;
 const MAX_TOOL_SUMMARY = 160;
 /** 完整工具輸入超過此大小才截斷（展開仍可看到大部分內容）。 */
 const MAX_TOOL_INPUT = 64 * 1024;
+/** 完整工具輸出超過此大小才截斷並標記 toolResultTruncated。 */
+const MAX_TOOL_RESULT = 64 * 1024;
+/** 結構化 diff hunks 的大小上限，避免超大寫檔撐爆訊息物件。 */
+const MAX_DIFF_HUNKS = 64 * 1024;
+const MAX_LCS_CELLS = 250_000;
+const DIFF_CONTEXT_LINES = 3;
 const HASH_PREFIX_LENGTH = 64;
 
 /**
@@ -59,7 +65,10 @@ class MessageIdAllocator {
 }
 
 function cloneMessage(message: ChatMessage): ChatMessage {
-  return { ...message };
+  return {
+    ...message,
+    ...(message.diff ? { diff: { ...message.diff } } : {}),
+  };
 }
 
 function sameMessage(a: ChatMessage | undefined, b: ChatMessage | undefined): boolean {
@@ -71,6 +80,7 @@ function sameMessage(a: ChatMessage | undefined, b: ChatMessage | undefined): bo
     && a.toolInput === b.toolInput
     && a.toolInputTruncated === b.toolInputTruncated
     && a.toolResult === b.toolResult
+    && a.toolResultTruncated === b.toolResultTruncated
     && a.diff?.path === b.diff?.path
     && a.diff?.hunks === b.diff?.hunks
     && a.timestamp === b.timestamp
@@ -117,6 +127,8 @@ function summarizeToolInput(input: unknown): string {
     'file_path',
     'path',
     'Path',
+    'TargetFile',
+    'notebook_path',
     'pattern',
     'query',
     'url',
@@ -163,6 +175,352 @@ function toolInputFields(input: unknown): { toolInput: string; toolInputTruncate
   return { toolInput: full.text, ...(full.truncated ? { toolInputTruncated: true } : {}) };
 }
 
+/** 將各家 tool result 內容轉為純文字，並套用 MAX_TOOL_RESULT 大小上限。 */
+function extractToolResultText(value: unknown): string {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const item of value) {
+      if (typeof item === 'string') {
+        if (item) parts.push(item);
+      } else if (item && typeof item === 'object') {
+        const record = item as Record<string, unknown>;
+        if (typeof record.text === 'string') parts.push(record.text);
+        else if (typeof record.content === 'string') parts.push(record.content);
+        else parts.push(stringifyFull(item));
+      }
+    }
+    return parts.join('\n');
+  }
+  return stringifyFull(value);
+}
+
+function fullToolResult(value: unknown): { text: string; truncated: boolean } {
+  const full = extractToolResultText(value);
+  if (full.length <= MAX_TOOL_RESULT) return { text: full, truncated: false };
+  return { text: full.slice(0, MAX_TOOL_RESULT), truncated: true };
+}
+
+/**
+ * Antigravity 的 transcript.jsonl 會把 args 中的字串再 JSON.stringify 一層（例如 "\"/path\""）。
+ * 此函式負責安全解包成一般字串，同時相容未雙重編碼的字串。
+ */
+function unwrapStringArg(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(value);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      // 不是 JSON 字串，保留原值。
+    }
+  }
+  return value;
+}
+
+function parseInputObject(input: unknown): Record<string, unknown> | null {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    try {
+      const parsed = JSON.parse(input);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  if (typeof input === 'object' && !Array.isArray(input)) return input as Record<string, unknown>;
+  return null;
+}
+
+function splitLines(text: string): string[] {
+  if (!text) return [];
+  const normalized = text.replace(/\r\n/g, '\n');
+  const parts = normalized.split('\n');
+  if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+  return parts;
+}
+
+function capDiffHunks(hunks: string): string {
+  if (hunks.length <= MAX_DIFF_HUNKS) return hunks;
+  return hunks.slice(0, MAX_DIFF_HUNKS) + '\n… (diff truncated)';
+}
+
+type DiffOp = { kind: 'equal' | 'del' | 'add'; line: string };
+
+/** 針對中小段編輯以 LCS 計算帶上下文的 unified diff hunk；過大時退回單一全段 hunk。 */
+function buildEditHunks(oldText: string, newText: string): string {
+  const oldLines = splitLines(oldText);
+  const newLines = splitLines(newText);
+  if (oldLines.length === 0 && newLines.length === 0) return '';
+
+  if (oldLines.length === 0) {
+    return `@@ -0,0 +1,${newLines.length} @@\n` + newLines.map((line) => `+${line}`).join('\n');
+  }
+  if (newLines.length === 0) {
+    return `@@ -1,${oldLines.length} +0,0 @@\n` + oldLines.map((line) => `-${line}`).join('\n');
+  }
+
+  if (oldLines.length * newLines.length > MAX_LCS_CELLS) {
+    return [
+      `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
+      ...oldLines.map((line) => `-${line}`),
+      ...newLines.map((line) => `+${line}`),
+    ].join('\n');
+  }
+
+  const m = oldLines.length;
+  const n = newLines.length;
+  const cols = n + 1;
+  const dp = new Int32Array((m + 1) * cols);
+  for (let i = m - 1; i >= 0; i--) {
+    const row = i * cols;
+    const nextRow = (i + 1) * cols;
+    for (let j = n - 1; j >= 0; j--) {
+      if (oldLines[i] === newLines[j]) {
+        dp[row + j] = dp[nextRow + j + 1] + 1;
+      } else {
+        const down = dp[nextRow + j];
+        const right = dp[row + j + 1];
+        dp[row + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  const ops: DiffOp[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (oldLines[i] === newLines[j]) {
+      ops.push({ kind: 'equal', line: oldLines[i] });
+      i++;
+      j++;
+    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+      ops.push({ kind: 'del', line: oldLines[i] });
+      i++;
+    } else {
+      ops.push({ kind: 'add', line: newLines[j] });
+      j++;
+    }
+  }
+  while (i < m) ops.push({ kind: 'del', line: oldLines[i++] });
+  while (j < n) ops.push({ kind: 'add', line: newLines[j++] });
+
+  const changedIndices: number[] = [];
+  for (let idx = 0; idx < ops.length; idx++) {
+    if (ops[idx].kind !== 'equal') changedIndices.push(idx);
+  }
+  if (!changedIndices.length) return '';
+
+  // 將相近變更合併為帶 DIFF_CONTEXT_LINES 上下文的 hunk 區段。
+  const ranges: { start: number; end: number }[] = [];
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - DIFF_CONTEXT_LINES);
+    const end = Math.min(ops.length - 1, idx + DIFF_CONTEXT_LINES);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev.end + 1) prev.end = end;
+    else ranges.push({ start, end });
+  }
+
+  // 預先計算每個 op 開始前的舊／新行號（1-based）。
+  const oldLineBefore = new Int32Array(ops.length + 1);
+  const newLineBefore = new Int32Array(ops.length + 1);
+  let oldCursor = 1;
+  let newCursor = 1;
+  for (let idx = 0; idx < ops.length; idx++) {
+    oldLineBefore[idx] = oldCursor;
+    newLineBefore[idx] = newCursor;
+    if (ops[idx].kind !== 'add') oldCursor++;
+    if (ops[idx].kind !== 'del') newCursor++;
+  }
+  oldLineBefore[ops.length] = oldCursor;
+  newLineBefore[ops.length] = newCursor;
+
+  const hunks: string[] = [];
+  for (const range of ranges) {
+    let oldCount = 0;
+    let newCount = 0;
+    const body: string[] = [];
+    for (let idx = range.start; idx <= range.end; idx++) {
+      const op = ops[idx];
+      if (op.kind === 'equal') {
+        oldCount++;
+        newCount++;
+        body.push(` ${op.line}`);
+      } else if (op.kind === 'del') {
+        oldCount++;
+        body.push(`-${op.line}`);
+      } else {
+        newCount++;
+        body.push(`+${op.line}`);
+      }
+    }
+    const oldStart = oldCount === 0 ? 0 : oldLineBefore[range.start];
+    const newStart = newCount === 0 ? 0 : newLineBefore[range.start];
+    hunks.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${body.join('\n')}`);
+  }
+  return hunks.join('\n');
+}
+
+function buildFileDiff(filePath: string, oldText: string, newText: string, created = false): ChatMessage['diff'] | undefined {
+  const hunks = buildEditHunks(oldText, newText);
+  if (!hunks) return undefined;
+  const header = created
+    ? `--- /dev/null\n+++ b/${filePath}\n`
+    : `--- a/${filePath}\n+++ b/${filePath}\n`;
+  return { path: filePath, hunks: capDiffHunks(header + hunks) };
+}
+
+/** 解析 Codex `*** Begin Patch` 格式或標準 unified diff，轉為 `{ path, hunks }`。 */
+function parseApplyPatchDiff(raw: string): ChatMessage['diff'] | undefined {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const beginIdx = normalized.indexOf('*** Begin Patch');
+  if (beginIdx >= 0) {
+    const endIdx = normalized.indexOf('*** End Patch', beginIdx);
+    const body = (endIdx >= 0 ? normalized.slice(beginIdx, endIdx) : normalized.slice(beginIdx)).split('\n');
+    let firstPath = '';
+    const out: string[] = [];
+    let currentOp: 'update' | 'add' | 'delete' | null = null;
+    for (const line of body) {
+      if (line.startsWith('*** Begin Patch') || line.startsWith('*** End Patch') || line.startsWith('*** End of File')) continue;
+      const updateMatch = /^\*\*\* Update File:\s*(.+)$/.exec(line);
+      if (updateMatch) {
+        const filePath = updateMatch[1].trim();
+        if (!firstPath) firstPath = filePath;
+        currentOp = 'update';
+        out.push(`--- a/${filePath}`, `+++ b/${filePath}`);
+        continue;
+      }
+      const addMatch = /^\*\*\* Add File:\s*(.+)$/.exec(line);
+      if (addMatch) {
+        const filePath = addMatch[1].trim();
+        if (!firstPath) firstPath = filePath;
+        currentOp = 'add';
+        out.push('--- /dev/null', `+++ b/${filePath}`, '@@ -0,0 +1 @@');
+        continue;
+      }
+      const delMatch = /^\*\*\* Delete File:\s*(.+)$/.exec(line);
+      if (delMatch) {
+        const filePath = delMatch[1].trim();
+        if (!firstPath) firstPath = filePath;
+        currentOp = 'delete';
+        out.push(`--- a/${filePath}`, '+++ /dev/null', '@@ -1 +0,0 @@');
+        continue;
+      }
+      if (line.startsWith('*** Move to:')) continue;
+      if (line.startsWith('@@')) {
+        out.push(line === '@@' ? '@@ -1 +1 @@' : line);
+      } else if (currentOp && (line.startsWith('+') || line.startsWith('-') || line.startsWith(' '))) {
+        out.push(line);
+      }
+    }
+    if (!firstPath || out.length === 0) return undefined;
+    return { path: firstPath, hunks: capDiffHunks(out.join('\n')) };
+  }
+
+  // 若已經是標準 unified diff（---/+++/@@）
+  if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(normalized)) {
+    const plusPath = /^\+\+\+\s+(?:b\/)?([^\t\n]+)/m.exec(normalized)?.[1]?.trim();
+    const minusPath = /^---\s+(?:a\/)?([^\t\n]+)/m.exec(normalized)?.[1]?.trim();
+    const filePath = (plusPath && plusPath !== '/dev/null' ? plusPath : minusPath) ?? '';
+    if (filePath && filePath !== '/dev/null') {
+      return { path: filePath, hunks: capDiffHunks(normalized.trim()) };
+    }
+  }
+  return undefined;
+}
+
+/** 依工具名稱與輸入判定是否為檔案編輯工具，若是則產出結構化 unified diff。 */
+function extractToolDiff(toolName: string, input: unknown): ChatMessage['diff'] | undefined {
+  const lower = toolName.toLowerCase();
+
+  // Codex apply_patch（原始字串或包在物件中的 patch/input）
+  if (lower === 'apply_patch') {
+    if (typeof input === 'string') return parseApplyPatchDiff(input);
+    const obj = parseInputObject(input);
+    const patchText = unwrapStringArg(obj?.patch ?? obj?.input ?? obj?.diff);
+    return patchText ? parseApplyPatchDiff(patchText) : undefined;
+  }
+
+  // Codex shell / local_shell_call 內嵌 `*** Begin Patch`
+  if (lower === 'shell' || lower === 'exec_command' || lower === 'local_shell_call') {
+    const obj = parseInputObject(input);
+    const rawCmd = typeof input === 'string'
+      ? input
+      : typeof obj?.cmd === 'string'
+        ? obj.cmd
+        : typeof obj?.command === 'string'
+          ? obj.command
+          : Array.isArray(obj?.command)
+            ? obj.command.join(' ')
+            : undefined;
+    if (rawCmd && rawCmd.includes('*** Begin Patch')) return parseApplyPatchDiff(rawCmd);
+    return undefined;
+  }
+
+  const obj = parseInputObject(input);
+  if (!obj) return undefined;
+
+  // Claude Edit / Pi edit / Antigravity edit_file / replace_file_content
+  if (lower === 'edit' || lower === 'edit_file' || lower === 'replace_file_content') {
+    const filePath = unwrapStringArg(obj.file_path ?? obj.path ?? obj.Path ?? obj.TargetFile);
+    if (!filePath) return undefined;
+    const oldText = unwrapStringArg(obj.old_string ?? obj.oldText ?? obj.Target ?? obj.TargetContent);
+    const newText = unwrapStringArg(obj.new_string ?? obj.newText ?? obj.Replacement ?? obj.ReplacementContent);
+    if (oldText !== undefined && newText !== undefined) {
+      return buildFileDiff(filePath, oldText, newText, false);
+    }
+    return undefined;
+  }
+
+  // Claude MultiEdit / Antigravity multi_replace_file_content
+  if (lower === 'multiedit' || lower === 'multi_edit' || lower === 'multi_replace_file_content') {
+    const filePath = unwrapStringArg(obj.file_path ?? obj.path ?? obj.Path ?? obj.TargetFile);
+    if (!filePath) return undefined;
+    const rawEdits = Array.isArray(obj.edits)
+      ? obj.edits
+      : Array.isArray(obj.ReplacementChunks)
+        ? obj.ReplacementChunks
+        : undefined;
+    if (!rawEdits?.length) return undefined;
+    const hunks: string[] = [];
+    for (const item of rawEdits) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const oldText = unwrapStringArg(rec.old_string ?? rec.oldText ?? rec.Target ?? rec.TargetContent);
+      const newText = unwrapStringArg(rec.new_string ?? rec.newText ?? rec.Replacement ?? rec.ReplacementContent);
+      if (oldText !== undefined && newText !== undefined) {
+        const part = buildEditHunks(oldText, newText);
+        if (part) hunks.push(part);
+      }
+    }
+    if (!hunks.length) return undefined;
+    return { path: filePath, hunks: capDiffHunks(`--- a/${filePath}\n+++ b/${filePath}\n${hunks.join('\n')}`) };
+  }
+
+  // Claude Write / Pi write / Antigravity write_file / write_to_file
+  if (lower === 'write' || lower === 'write_file' || lower === 'write_to_file') {
+    const filePath = unwrapStringArg(obj.file_path ?? obj.path ?? obj.Path ?? obj.TargetFile);
+    const content = unwrapStringArg(obj.content ?? obj.Content ?? obj.CodeContent);
+    if (filePath && content !== undefined) {
+      return buildFileDiff(filePath, '', content, true);
+    }
+    return undefined;
+  }
+
+  // Claude NotebookEdit
+  if (lower === 'notebookedit' || lower === 'notebook_edit') {
+    const filePath = unwrapStringArg(obj.notebook_path ?? obj.file_path ?? obj.path);
+    const newSource = unwrapStringArg(obj.new_source);
+    if (filePath && newSource !== undefined) {
+      return buildFileDiff(filePath, '', newSource, false);
+    }
+  }
+
+  return undefined;
+}
+
 function parseTime(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
   if (typeof value === 'string' && value) {
@@ -176,8 +534,8 @@ function withTime<T extends Omit<ChatMessage, 'id'> & { id: string }>(message: T
   return timestamp !== undefined ? { ...message, timestamp } : message;
 }
 
-function pushMessage(messages: ChatMessage[], message: ChatMessage): void {
-  if (!message.text.trim() && message.role !== 'tool') return;
+function pushMessage(messages: ChatMessage[], message: ChatMessage): ChatMessage | undefined {
+  if (!message.text.trim() && message.role !== 'tool') return undefined;
   const last = messages[messages.length - 1];
   // 同一回合連續的文字區塊合併成一個泡泡，並保留原本的 id。
   if (last && last.role === message.role && message.role === 'assistant') {
@@ -187,9 +545,10 @@ function pushMessage(messages: ChatMessage[], message: ChatMessage): void {
       if (last.timestamp === undefined) last.timestamp = end;
       else if (end > last.timestamp) last.endTimestamp = end;
     }
-    return;
+    return last;
   }
   messages.push(message);
+  return message;
 }
 
 /**
@@ -306,21 +665,21 @@ abstract class BaseTranscriptParser implements IncrementalTranscriptParser {
       toolInput?: string;
       toolInputTruncated?: boolean;
       toolResult?: string;
+      toolResultTruncated?: boolean;
       diff?: ChatMessage['diff'];
     },
-  ): void {
-    if (!text.trim() && role !== 'tool') return;
+  ): ChatMessage | undefined {
+    if (!text.trim() && role !== 'tool') return undefined;
     const last = this.messages[this.messages.length - 1];
     // 連續的 assistant 訊息會合併進上一則，不消耗新的雜湊序號，確保跨重讀 id 穩定。
     if (last && last.role === 'assistant' && role === 'assistant') {
-      pushMessage(this.messages, {
+      return pushMessage(this.messages, {
         id: last.id,
         role,
         text,
         ...(options?.timestamp !== undefined ? { timestamp: options.timestamp } : {}),
         ...(options?.endTimestamp !== undefined ? { endTimestamp: options.endTimestamp } : {}),
       });
-      return;
     }
     const id = this.ids.allocate(this.source, role, text, options?.nativeKey, options?.tool);
     const message: ChatMessage = withTime(
@@ -332,12 +691,36 @@ abstract class BaseTranscriptParser implements IncrementalTranscriptParser {
         ...(options?.toolInput !== undefined ? { toolInput: options.toolInput } : {}),
         ...(options?.toolInputTruncated ? { toolInputTruncated: true } : {}),
         ...(options?.toolResult !== undefined ? { toolResult: options.toolResult } : {}),
+        ...(options?.toolResultTruncated ? { toolResultTruncated: true } : {}),
         ...(options?.diff !== undefined ? { diff: options.diff } : {}),
         ...(options?.endTimestamp !== undefined ? { endTimestamp: options.endTimestamp } : {}),
       },
       options?.timestamp,
     );
-    pushMessage(this.messages, message);
+    return pushMessage(this.messages, message);
+  }
+
+  /**
+   * 將配對到的工具輸出寫入目標 tool 訊息，並套用大小截斷保護。
+   * 若目標訊息早於上一筆已送出的末則（例如並行多個工具呼叫先後回傳結果），
+   * 標記 needsReset 以確保增量 delta 不會漏掉前綴訊息的更新。
+   */
+  protected attachToolResult(target: ChatMessage | undefined, rawResult: unknown, endTs?: number): void {
+    if (!target) return;
+    const { text, truncated } = fullToolResult(rawResult);
+    if (!text) return;
+    target.toolResult = text;
+    if (truncated) target.toolResultTruncated = true;
+    else delete target.toolResultTruncated;
+    if (endTs !== undefined && target.timestamp !== undefined && endTs > target.timestamp) {
+      target.endTimestamp = endTs;
+    }
+    if (this.hasCheckpoint) {
+      const idx = this.messages.indexOf(target);
+      if (idx >= 0 && idx < this.checkpointCount - 1) {
+        this.needsReset = true;
+      }
+    }
   }
 
   private recordCheckpoint(usage: Usage | undefined): void {
@@ -412,6 +795,9 @@ class ClaudeParser extends BaseTranscriptParser {
   // Claude Code 會把同一則回覆拆成多行，每行帶相同的 usage，所以依訊息 id 只算一次。
   private readonly usageById = new Map<string, any>();
   private lastUsage: any;
+  private readonly toolById = new Map<string, ChatMessage>();
+  /** 缺少 tool_use.id 的精簡紀錄改採 FIFO 配對。 */
+  private readonly unkeyedTools: ChatMessage[] = [];
 
   constructor() {
     super('claude');
@@ -453,6 +839,12 @@ class ClaudeParser extends BaseTranscriptParser {
         return;
       }
       if (Array.isArray(content)) {
+        for (const part of content) {
+          if (part?.type !== 'tool_result') continue;
+          const useId = typeof part.tool_use_id === 'string' && part.tool_use_id ? part.tool_use_id : undefined;
+          const target = useId ? this.toolById.get(useId) : this.unkeyedTools.shift();
+          this.attachToolResult(target, part.content, ts);
+        }
         const texts = content
           .filter((part: any) => part?.type === 'text' && typeof part.text === 'string')
           .map((part: any) => part.text as string)
@@ -477,15 +869,23 @@ class ClaudeParser extends BaseTranscriptParser {
         if (part?.type === 'text' && typeof part.text === 'string') {
           this.addMessage('assistant', part.text, { timestamp: ts, nativeKey: msgKey });
         } else if (part?.type === 'tool_use') {
-          const toolKey = typeof part.id === 'string' && part.id
-            ? `t:${part.id}`
+          const toolName = String(part.name ?? 'tool');
+          const partId = typeof part.id === 'string' && part.id ? part.id : undefined;
+          const toolKey = partId
+            ? `t:${partId}`
             : msgKey ? `${msgKey}:t:${partIndex}` : undefined;
-          this.addMessage('tool', summarizeToolInput(part.input), {
-            tool: String(part.name ?? 'tool'),
+          const diff = extractToolDiff(toolName, part.input);
+          const created = this.addMessage('tool', summarizeToolInput(part.input), {
+            tool: toolName,
             timestamp: ts,
             nativeKey: toolKey,
             ...toolInputFields(part.input),
+            ...(diff ? { diff } : {}),
           });
+          if (created) {
+            if (partId) this.toolById.set(partId, created);
+            else this.unkeyedTools.push(created);
+          }
         }
       });
     }
@@ -512,6 +912,8 @@ function codexText(content: unknown): string {
 }
 
 class CodexParser extends BaseTranscriptParser {
+  private readonly toolByCallId = new Map<string, ChatMessage>();
+
   constructor() {
     super('codex');
   }
@@ -549,9 +951,8 @@ class CodexParser extends BaseTranscriptParser {
     }
     if (entry.type !== 'response_item') return;
     const ts = parseTime(entry.timestamp);
-    const nativeId = typeof payload.call_id === 'string' && payload.call_id
-      ? payload.call_id
-      : typeof payload.id === 'string' && payload.id ? payload.id : undefined;
+    const callId = typeof payload.call_id === 'string' && payload.call_id ? payload.call_id : undefined;
+    const nativeId = callId ?? (typeof payload.id === 'string' && payload.id ? payload.id : undefined);
     if (payload.type === 'message') {
       const body = codexText(payload.content);
       if (payload.role === 'user') {
@@ -562,13 +963,30 @@ class CodexParser extends BaseTranscriptParser {
       return;
     }
     if (payload.type === 'function_call' || payload.type === 'custom_tool_call' || payload.type === 'local_shell_call') {
+      const toolName = String(payload.name ?? 'shell');
       const input = payload.arguments ?? payload.input ?? payload.action;
-      this.addMessage('tool', summarizeToolInput(input), {
-        tool: String(payload.name ?? 'shell'),
+      const diff = extractToolDiff(toolName, input);
+      const created = this.addMessage('tool', summarizeToolInput(input), {
+        tool: toolName,
         timestamp: ts,
         nativeKey: nativeId ? `t:${nativeId}` : undefined,
         ...toolInputFields(input),
+        ...(diff ? { diff } : {}),
       });
+      if (created && callId) this.toolByCallId.set(callId, created);
+      return;
+    }
+    if (
+      payload.type === 'function_call_output'
+      || payload.type === 'custom_tool_call_output'
+      || payload.type === 'local_shell_call_output'
+    ) {
+      const target = callId ? this.toolByCallId.get(callId) : undefined;
+      this.attachToolResult(target, payload.output, ts);
+      if (ts !== undefined && this.messages.length && this.messages[this.messages.length - 1].role !== 'user') {
+        const prev = this.messages[this.messages.length - 1];
+        if (prev.timestamp !== undefined && ts > prev.timestamp) prev.endTimestamp = ts;
+      }
       return;
     }
     if (ts !== undefined && this.messages.length && this.messages[this.messages.length - 1].role !== 'user') {
@@ -583,6 +1001,9 @@ class AgyParser extends BaseTranscriptParser {
   private totalTokens = 0;
   private outputTokens = 0;
   private hasUsage = false;
+  private readonly toolById = new Map<string, ChatMessage>();
+  /** Antigravity 的 tool_calls 後續會依序產生對應的 MODEL/GENERIC 步驟，採 FIFO 配對。 */
+  private readonly pendingTools: ChatMessage[] = [];
 
   constructor() {
     super('agy');
@@ -594,6 +1015,7 @@ class AgyParser extends BaseTranscriptParser {
     const endTs = parseTime(entry.completed_at);
     const stepKey = typeof entry.step_index === 'number' && Number.isFinite(entry.step_index) ? `s${entry.step_index}` : undefined;
     if (entry.source === 'USER_EXPLICIT' && entry.type === 'USER_INPUT' && typeof entry.content === 'string') {
+      this.pendingTools.length = 0;
       const body = extractAgyUserRequest(entry.content);
       if (body && !isInjectedUserText(body)) {
         this.addMessage('user', body, { timestamp: ts, nativeKey: stepKey ? `${stepKey}:u` : undefined });
@@ -601,6 +1023,7 @@ class AgyParser extends BaseTranscriptParser {
       return;
     }
     if (entry.source === 'MODEL' && entry.type === 'PLANNER_RESPONSE') {
+      this.pendingTools.length = 0;
       if (typeof entry.model === 'string' && entry.model) {
         this.model = entry.model;
         const effortMatch = /-(low|medium|high|xhigh|max)$/i.exec(entry.model);
@@ -618,16 +1041,25 @@ class AgyParser extends BaseTranscriptParser {
       if (Array.isArray(entry.tool_calls)) {
         entry.tool_calls.forEach((call: any, callIdx: number) => {
           if (!call || typeof call !== 'object') return;
-          const toolKey = typeof call.id === 'string' && call.id
-            ? `t:${call.id}`
+          const toolName = String(call.name ?? 'tool');
+          const callId = typeof call.id === 'string' && call.id ? call.id : undefined;
+          const toolKey = callId
+            ? `t:${callId}`
             : stepKey ? `${stepKey}:t:${callIdx}` : undefined;
-          this.addMessage('tool', summarizeToolInput(call.args ?? call.input), {
-            tool: String(call.name ?? 'tool'),
+          const rawInput = call.args ?? call.input;
+          const diff = extractToolDiff(toolName, rawInput);
+          const created = this.addMessage('tool', summarizeToolInput(rawInput), {
+            tool: toolName,
             timestamp: ts,
             endTimestamp: endTs && ts && endTs > ts ? endTs : undefined,
             nativeKey: toolKey,
-            ...toolInputFields(call.args ?? call.input),
+            ...toolInputFields(rawInput),
+            ...(diff ? { diff } : {}),
           });
+          if (created) {
+            if (callId) this.toolById.set(callId, created);
+            this.pendingTools.push(created);
+          }
         });
       }
       if (typeof entry.content === 'string' && entry.content.trim()) {
@@ -638,6 +1070,22 @@ class AgyParser extends BaseTranscriptParser {
         });
       }
       return;
+    }
+    if (entry.source === 'MODEL' && (entry.type === 'GENERIC' || entry.type === 'TOOL_RESULT') && entry.content != null) {
+      const refId = typeof entry.tool_call_id === 'string' && entry.tool_call_id
+        ? entry.tool_call_id
+        : typeof entry.call_id === 'string' && entry.call_id ? entry.call_id : undefined;
+      let target: ChatMessage | undefined;
+      if (refId) {
+        target = this.toolById.get(refId);
+        if (target) {
+          const idx = this.pendingTools.indexOf(target);
+          if (idx >= 0) this.pendingTools.splice(idx, 1);
+        }
+      } else {
+        target = this.pendingTools.shift();
+      }
+      this.attachToolResult(target, entry.content, endTs ?? ts);
     }
     if (ts !== undefined && this.messages.length && this.messages[this.messages.length - 1].role !== 'user') {
       const prev = this.messages[this.messages.length - 1];
@@ -666,6 +1114,7 @@ class AgyParser extends BaseTranscriptParser {
 class PiParser extends BaseTranscriptParser {
   private readonly entries: any[] = [];
   private readonly byId = new Map<string, any>();
+  private readonly toolByCallId = new Map<string, ChatMessage>();
   private leafId: string | null = null;
   private totalTokens = 0;
   private outputTokens = 0;
@@ -711,6 +1160,7 @@ class PiParser extends BaseTranscriptParser {
     this.usage = undefined;
     this.totalTokens = 0;
     this.outputTokens = 0;
+    this.toolByCallId.clear();
     this.ids.reset();
     for (const entry of branch) this.applyBranchEntry(entry);
     this.needsReset = true;
@@ -734,6 +1184,12 @@ class PiParser extends BaseTranscriptParser {
     const content = typeof message.content === 'string'
       ? [{ type: 'text', text: message.content }]
       : Array.isArray(message.content) ? message.content : [];
+    if (message.role === 'toolResult') {
+      const callId = typeof message.toolCallId === 'string' && message.toolCallId ? message.toolCallId : undefined;
+      const target = callId ? this.toolByCallId.get(callId) : undefined;
+      this.attachToolResult(target, message.content, ts);
+      return;
+    }
     if (message.role === 'user') {
       const texts = content
         .filter((part: any) => part?.type === 'text' && typeof part.text === 'string')
@@ -761,15 +1217,20 @@ class PiParser extends BaseTranscriptParser {
       if (part?.type === 'text' && typeof part.text === 'string') {
         this.addMessage('assistant', part.text.trim(), { timestamp: ts, nativeKey: entryId ? `a:${entryId}` : undefined });
       } else if (part?.type === 'toolCall') {
-        const toolKey = typeof part.id === 'string' && part.id
-          ? `t:${part.id}`
+        const toolName = String(part.name ?? 'tool');
+        const callId = typeof part.id === 'string' && part.id ? part.id : undefined;
+        const toolKey = callId
+          ? `t:${callId}`
           : entryId ? `t:${entryId}:${partIdx}` : undefined;
-        this.addMessage('tool', summarizeToolInput(part.arguments), {
-          tool: String(part.name ?? 'tool'),
+        const diff = extractToolDiff(toolName, part.arguments);
+        const created = this.addMessage('tool', summarizeToolInput(part.arguments), {
+          tool: toolName,
           timestamp: ts,
           nativeKey: toolKey,
           ...toolInputFields(part.arguments),
+          ...(diff ? { diff } : {}),
         });
+        if (created && callId) this.toolByCallId.set(callId, created);
       }
     });
   }

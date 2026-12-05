@@ -27,6 +27,7 @@ function sameMessage(a: ChatMessage | undefined, b: ChatMessage | undefined): bo
     && a.toolInput === b.toolInput
     && a.toolInputTruncated === b.toolInputTruncated
     && a.toolResult === b.toolResult
+    && a.toolResultTruncated === b.toolResultTruncated
     && a.diff?.path === b.diff?.path
     && a.diff?.hunks === b.diff?.hunks
     && a.timestamp === b.timestamp

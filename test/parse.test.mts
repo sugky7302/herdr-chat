@@ -39,7 +39,7 @@ test('Claude：保留使用者文字、助理文字與工具摘要，略過系�
   assert.deepEqual(stripIds(parsed.messages), [
     { role: 'user', text: '幫我看 README' },
     { role: 'notice', text: '/model opus' },
-    { role: 'tool', tool: 'Bash', text: 'cat README.md', toolInput: '{\n  "command": "cat README.md"\n}' },
+    { role: 'tool', tool: 'Bash', text: 'cat README.md', toolInput: '{\n  "command": "cat README.md"\n}', toolResult: 'ok' },
     { role: 'assistant', text: '第一段\n\n第二段' },
   ]);
 });
@@ -145,7 +145,7 @@ test('Antigravity：解析 USER_REQUEST、工具呼叫、回覆、模型、effor
   assert.equal(parsed.effort, 'medium');
   assert.deepEqual(stripIds(parsed.messages), [
     { role: 'user', text: '請讀取 wE:p1 的最新輸出' },
-    { role: 'tool', tool: 'run_command', text: 'herdr --help', toolInput: '{\n  "CommandLine": "herdr --help"\n}' },
+    { role: 'tool', tool: 'run_command', text: 'herdr --help', toolInput: '{\n  "CommandLine": "herdr --help"\n}', toolResult: 'Command exited with code 0.' },
     { role: 'assistant', text: '已完成總結。' },
   ]);
   assert.deepEqual(parsed.usage, {
@@ -194,7 +194,7 @@ test('Pi：只顯示目前分支，解析模型、thinking、工具呼叫與 tok
   assert.deepEqual(stripIds(parsed.messages), [
     { role: 'user', text: '列出檔案' },
     { role: 'assistant', text: '我先查看目錄。' },
-    { role: 'tool', tool: 'bash', text: 'ls -la', toolInput: '{\n  "command": "ls -la",\n  "timeout": 15\n}' },
+    { role: 'tool', tool: 'bash', text: 'ls -la', toolInput: '{\n  "command": "ls -la",\n  "timeout": 15\n}', toolResult: 'a.txt' },
     { role: 'user', text: '只看 a.txt' },
     { role: 'assistant', text: 'a.txt 是空檔案。' },
   ]);
@@ -228,5 +228,196 @@ test('訊息 id 跨重讀與增量解析保持穩定且唯一', () => {
     assert.equal(delta.updateLast?.text, '第一段\n\n第二段');
     assert.equal(delta.append?.length, 1);
     assert.equal(delta.append?.[0].id, full1.messages[3].id);
+  }
+});
+
+test('Claude：依 tool_use_id 配對 toolResult，並為 Edit/Write/MultiEdit 產出 diff', () => {
+  const text = lines(
+    {
+      type: 'assistant',
+      message: {
+        id: 'm1',
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'tu-edit',
+            name: 'Edit',
+            input: { file_path: 'src/app.ts', old_string: 'const a = 1;\nconst b = 2;', new_string: 'const a = 1;\nconst b = 3;' },
+          },
+          {
+            type: 'tool_use',
+            id: 'tu-write',
+            name: 'Write',
+            input: { file_path: 'src/new.ts', content: 'export const x = 42;\n' },
+          },
+          {
+            type: 'tool_use',
+            id: 'tu-multi',
+            name: 'MultiEdit',
+            input: {
+              file_path: 'src/multi.ts',
+              edits: [
+                { old_string: 'oldA', new_string: 'newA' },
+                { old_string: 'oldB', new_string: 'newB' },
+              ],
+            },
+          },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu-write', content: [{ type: 'text', text: 'Created src/new.ts' }] },
+          { type: 'tool_result', tool_use_id: 'tu-edit', content: 'Updated src/app.ts' },
+          { type: 'tool_result', tool_use_id: 'tu-multi', content: 'Applied 2 edits' },
+        ],
+      },
+    },
+  );
+  const parsed = parseClaude(text);
+  assert.equal(parsed.messages.length, 3);
+
+  const [editMsg, writeMsg, multiMsg] = parsed.messages;
+  assert.equal(editMsg.toolResult, 'Updated src/app.ts');
+  assert.equal(editMsg.diff?.path, 'src/app.ts');
+  assert.match(editMsg.diff?.hunks ?? '', /--- a\/src\/app\.ts\n\+\+\+ b\/src\/app\.ts/);
+  assert.match(editMsg.diff?.hunks ?? '', /-const b = 2;\n\+const b = 3;/);
+
+  assert.equal(writeMsg.toolResult, 'Created src/new.ts');
+  assert.equal(writeMsg.diff?.path, 'src/new.ts');
+  assert.match(writeMsg.diff?.hunks ?? '', /--- \/dev\/null\n\+\+\+ b\/src\/new\.ts\n@@ -0,0 \+1,1 @@\n\+export const x = 42;/);
+
+  assert.equal(multiMsg.toolResult, 'Applied 2 edits');
+  assert.equal(multiMsg.diff?.path, 'src/multi.ts');
+  assert.match(multiMsg.diff?.hunks ?? '', /-oldA\n\+newA/);
+  assert.match(multiMsg.diff?.hunks ?? '', /-oldB\n\+newB/);
+});
+
+test('Codex：依 call_id 配對 function_call_output 與 custom_tool_call_output，並解析 apply_patch diff', () => {
+  const patch = [
+    '*** Begin Patch',
+    '*** Update File: src/index.ts',
+    '@@',
+    ' const keep = true;',
+    '-const v = 1;',
+    '+const v = 2;',
+    '*** End Patch',
+  ].join('\n');
+  const text = lines(
+    { type: 'response_item', payload: { type: 'function_call', call_id: 'call-1', name: 'shell', arguments: '{"command":["echo","hi"]}' } },
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'call-1', output: 'hi\n' } },
+    { type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call-2', name: 'apply_patch', input: patch } },
+    { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call-2', output: 'Success. Updated 1 file.' } },
+  );
+  const parsed = parseCodex(text);
+  assert.equal(parsed.messages.length, 2);
+
+  const [shellMsg, patchMsg] = parsed.messages;
+  assert.equal(shellMsg.toolResult, 'hi\n');
+  assert.equal(shellMsg.diff, undefined, '一般 shell 指令不應產生 diff');
+
+  assert.equal(patchMsg.toolResult, 'Success. Updated 1 file.');
+  assert.equal(patchMsg.diff?.path, 'src/index.ts');
+  assert.match(patchMsg.diff?.hunks ?? '', /--- a\/src\/index\.ts\n\+\+\+ b\/src\/index\.ts/);
+  assert.match(patchMsg.diff?.hunks ?? '', /-const v = 1;\n\+const v = 2;/);
+});
+
+test('Antigravity：依 FIFO 配對多個 GENERIC 結果，並解析雙重編碼的 edit_file/write_file diff', () => {
+  const text = lines(
+    {
+      step_index: 10,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        {
+          name: 'edit_file',
+          args: {
+            Path: JSON.stringify('/repo/src/a.ts'),
+            Target: JSON.stringify('const x = 1;'),
+            Replacement: JSON.stringify('const x = 2;'),
+          },
+        },
+        {
+          name: 'write_file',
+          args: {
+            Path: JSON.stringify('/repo/src/b.ts'),
+            Content: JSON.stringify('export const b = true;\n'),
+          },
+        },
+      ],
+    },
+    { step_index: 11, source: 'MODEL', type: 'GENERIC', content: 'Made 1 replacement in /repo/src/a.ts' },
+    { step_index: 12, source: 'MODEL', type: 'GENERIC', content: 'Created file.' },
+  );
+  const parsed = parseAgy(text);
+  assert.equal(parsed.messages.length, 2);
+
+  const [editMsg, writeMsg] = parsed.messages;
+  assert.equal(editMsg.toolResult, 'Made 1 replacement in /repo/src/a.ts');
+  assert.equal(editMsg.diff?.path, '/repo/src/a.ts');
+  assert.match(editMsg.diff?.hunks ?? '', /-const x = 1;\n\+const x = 2;/);
+
+  assert.equal(writeMsg.toolResult, 'Created file.');
+  assert.equal(writeMsg.diff?.path, '/repo/src/b.ts');
+  assert.match(writeMsg.diff?.hunks ?? '', /\+export const b = true;/);
+});
+
+test('Pi：依 toolCallId 配對 edit/write 結果與 diff', () => {
+  const text = lines(
+    { type: 'session', version: 3, id: 's1', cwd: '/repo' },
+    {
+      type: 'message', id: 'a1', parentId: null,
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'p-edit', name: 'edit', arguments: { path: 'lib/util.ts', oldText: 'return 1;', newText: 'return 2;' } },
+          { type: 'toolCall', id: 'p-write', name: 'write', arguments: { path: 'lib/new.ts', content: 'hello\n' } },
+        ],
+      },
+    },
+    { type: 'message', id: 'r1', parentId: 'a1', message: { role: 'toolResult', toolCallId: 'p-edit', toolName: 'edit', content: [{ type: 'text', text: 'Edited lib/util.ts' }] } },
+    { type: 'message', id: 'r2', parentId: 'r1', message: { role: 'toolResult', toolCallId: 'p-write', toolName: 'write', content: [{ type: 'text', text: 'Wrote lib/new.ts' }] } },
+  );
+  const parsed = parsePi(text);
+  assert.equal(parsed.messages.length, 2);
+
+  const [editMsg, writeMsg] = parsed.messages;
+  assert.equal(editMsg.toolResult, 'Edited lib/util.ts');
+  assert.equal(editMsg.diff?.path, 'lib/util.ts');
+  assert.match(editMsg.diff?.hunks ?? '', /-return 1;\n\+return 2;/);
+
+  assert.equal(writeMsg.toolResult, 'Wrote lib/new.ts');
+  assert.equal(writeMsg.diff?.path, 'lib/new.ts');
+  assert.match(writeMsg.diff?.hunks ?? '', /\+hello/);
+});
+
+test('toolResult 超過 64KB 時截斷並標記 toolResultTruncated，且增量解析可正確發出 updateLast', () => {
+  const bigOutput = 'x'.repeat(70 * 1024);
+  const callLine = JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'function_call', call_id: 'big-1', name: 'shell', arguments: '{"command":["cat","big.log"]}' },
+  });
+  const resultLine = JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'function_call_output', call_id: 'big-1', output: bigOutput },
+  });
+
+  const inc = createTranscriptParser('codex');
+  inc.feedLine(callLine);
+  const snap = inc.snapshot();
+  assert.equal(snap.messages.length, 1);
+  assert.equal(snap.messages[0].toolResult, undefined);
+
+  inc.feedLine(resultLine);
+  const delta = inc.drainDelta();
+  assert.equal(delta.kind, 'patch');
+  if (delta.kind === 'patch') {
+    assert.equal(delta.updateLast?.id, snap.messages[0].id);
+    assert.equal(delta.updateLast?.toolResult?.length, 64 * 1024);
+    assert.equal(delta.updateLast?.toolResultTruncated, true);
   }
 });
