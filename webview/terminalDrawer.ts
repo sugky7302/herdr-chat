@@ -23,6 +23,9 @@ export class TerminalDrawer {
   private lastSeq = 0;
   private interactive = false;
   private ready = false;
+  /** 已連續 ack 到的 seq（背壓：只回報連續消費）。 */
+  private ackedSeq = 0;
+  private writtenSeqs = new Set<number>();
 
   constructor(
     private readonly send: (message: FromWebview) => void,
@@ -77,10 +80,14 @@ export class TerminalDrawer {
         this.releaseFocus();
         return false;
       }
-      // 放行 VS Code 全域熱鍵（不交給終端機）：命令面板、設定、切換 VS Code 終端機。
+      // 精確放行 VS Code 全域熱鍵（不交給終端機）：
+      // - Linux/Windows 切 agent：Ctrl+Alt+[/]（會被 xterm 編碼成 ESC+[，需放行）
+      // - 命令面板等：Ctrl/Cmd+Shift+字母
+      // - 設定 Ctrl/Cmd+,、切換 VS Code 終端機 Ctrl/Cmd+`、命令面板 F1
       const mod = event.ctrlKey || event.metaKey;
-      if (mod && event.shiftKey && event.key.length === 1) return false;
-      if (mod && (event.key === ',' || event.key === '`')) return false;
+      if (mod && event.altKey && (event.key === '[' || event.key === ']')) return false;
+      if (mod && event.shiftKey && /^[a-z]$/i.test(event.key)) return false;
+      if (mod && !event.altKey && !event.shiftKey && (event.key === ',' || event.key === '`')) return false;
       if (event.key === 'F1') return false;
       return true;
     });
@@ -123,8 +130,19 @@ export class TerminalDrawer {
     if (this.opened && this.paneId) this.unsubscribe(this.paneId);
     this.paneId = paneId;
     this.lastSeq = 0;
+    this.ackedSeq = 0;
+    this.writtenSeqs.clear();
     // 唯讀模式要求 observe，避免拿到遠端尺寸控制；打字模式才允許輸入。
     this.send({ type: 'terminalSubscribe', paneId, observe: !this.interactive });
+  }
+
+  /** Webview 重新可見時，若抽屜仍開著，重訂目前 pane（host 已 release）。 */
+  resubscribe(): void {
+    if (!this.opened || !this.paneId) return;
+    this.lastSeq = 0;
+    this.ackedSeq = 0;
+    this.writtenSeqs.clear();
+    this.send({ type: 'terminalSubscribe', paneId: this.paneId, observe: !this.interactive });
   }
 
   /** 關閉抽屜並釋放串流。silent 不觸發整頁重繪（呼叫端自己會 render）。 */
@@ -153,22 +171,37 @@ export class TerminalDrawer {
       if (frame.cols && frame.rows) this.term.resize(frame.cols, frame.rows);
       else this.safeFit();
       this.term.reset();
+      // reset 表示新串流：重設背壓游標。
+      this.ackedSeq = 0;
+      this.writtenSeqs.clear();
     }
     if (frame.cols && frame.rows && !frame.reset) this.term.resize(frame.cols, frame.rows);
     if (frame.close !== undefined) {
       this.applyInteractive(false);
       this.label.textContent = frame.close ? t("Terminal disconnected: {0}", frame.close) : t("Terminal disconnected");
     }
-    // 背壓：DATA 在 xterm 寫完後才 ACK，credit 才回報，避免高流量淹沒。
+    // 背壓：DATA 在 xterm 寫完後才標記已寫，連續 seq 才 ACK；尺寸等非 data 訊框立即標記。
     if (frame.data) {
-      this.term.write(frame.data, () => this.ack(frame));
+      const seq = frame.seq;
+      const paneId = frame.paneId;
+      this.term.write(frame.data, () => this.markWritten(paneId, seq));
     } else {
-      this.ack(frame);
+      this.markWritten(frame.paneId, frame.seq);
     }
   }
 
-  private ack(frame: TerminalFrame): void {
-    this.send({ type: 'terminalAck', paneId: frame.paneId, seq: frame.seq });
+  private markWritten(paneId: string, seq: number): void {
+    if (paneId !== this.paneId) return; // 已切 pane，忽略舊串流的寫完回呼
+    this.writtenSeqs.add(seq);
+    let advanced = false;
+    while (this.writtenSeqs.has(this.ackedSeq + 1)) {
+      this.ackedSeq++;
+      this.writtenSeqs.delete(this.ackedSeq);
+      advanced = true;
+    }
+    if (advanced) {
+      this.send({ type: 'terminalAck', paneId, seq: this.ackedSeq });
+    }
   }
 
   private unsubscribe(paneId: string): void {

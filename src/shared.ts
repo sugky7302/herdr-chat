@@ -173,6 +173,7 @@ export type ToWebview =
   | { type: 'settingsState'; requestId: string; snapshot?: SettingsSnapshot; error?: string }
   | { type: 'settingsOperation'; operationId: string; snapshot?: SettingsSnapshot; error?: string; output?: string }
   | { type: 'openedPane'; paneId: string }
+  | { type: 'webviewVisible' }
   | { type: 'completions'; requestId: number; items: CompletionItem[] }
   | { type: 'attachments'; paneId: string; paths: string[] }
   | { type: 'queuedUpdated'; paneId: string; id: number; error?: string }

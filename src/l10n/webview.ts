@@ -299,5 +299,6 @@ export const webviewMessages: Record<string, string> = {
   "Terminal disconnected: {0}": "終端機已中斷：{0}",
   "Terminal disconnected": "終端機已中斷",
   "Truncated — open the terminal to see the full input": "已截斷——可開啟終端機查看完整輸入",
+  "Truncated — open the terminal to see the full output": "已截斷——可開啟終端機查看完整輸出",
   "Result": "結果"
 };

@@ -105,6 +105,9 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
     case 'terminalFrame':
       terminalDrawer.handleFrame(message);
       break;
+    case 'webviewVisible':
+      terminalDrawer.resubscribe();
+      break;
     case 'completions':
       chat.onCompletions(message.requestId, message.items);
       break;
@@ -641,6 +644,7 @@ const taskView: TaskView = new TaskView({
   draftMark: (paneId) => (hasDraft(paneId) ? draftMark() : null),
   history: () => go({ view: 'history' }),
   newAgent: (tabId) => go({ view: 'newAgent', tabId }),
+  onChatLeave: () => terminalDrawer.close(),
 }, taskUi);
 
 const settingsView = new SettingsView({ h, icon, send, back: () => go({ view: 'history' }) });

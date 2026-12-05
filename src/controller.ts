@@ -154,7 +154,19 @@ export class Controller implements vscode.Disposable {
   /** webview 目前想顯示的 pane 終端機（抽屜開啟時非 null）。 */
   private terminalSubscribed: string | null = null;
   /** 目前活著的 attach 串流（單一 xterm 抽屜全域複用）。 */
-  private terminalStream: { paneId: string; stream: AttachStream; seq: number; pendingBytes: Map<number, number>; identity: AgentIdentity } | null = null;
+  private terminalStream: {
+    paneId: string;
+    stream: AttachStream;
+    seq: number;
+    pendingBytes: Map<number, number>;
+    identity: AgentIdentity;
+    /** 每次 subscribe/模式切換 +1；晚到舊附接的 generation 不符會被丟棄。 */
+    generation: number;
+    mode: 'readonly' | 'interactive';
+    /** 已連續 ack 到的 seq（背壓連續清除）。 */
+    ackedSeq: number;
+  } | null = null;
+  private terminalGeneration = 0;
   private terminalReattachTimer: NodeJS.Timeout | undefined;
 
   constructor(
@@ -620,6 +632,21 @@ export class Controller implements vscode.Disposable {
     if (reason) throw Object.assign(new Error(reason), { code: 'planner_read_only' });
   }
 
+  /**
+   * 共用寫入閘：協作唯讀 + 原生終端機反向互斥。
+   * 原生終端機佔用該 pane 時，側邊欄的 send/queue/確認/中斷一律拒絕，
+   * 避免兩個 client 同時操作同一回合。
+   */
+  private assertWritable(paneId: string, options: { requireNoNative?: boolean } = {}): void {
+    this.assertPlannerWritable(paneId);
+    if (options.requireNoNative !== false && this.nativeTerminals?.hasActive(paneId)) {
+      throw Object.assign(
+        new Error(t("This pane is open in a VS Code terminal. Close or detach it before sending from the sidebar.")),
+        { code: 'native_occupied' },
+      );
+    }
+  }
+
   private refreshQueueCheckpoint(paneId: string): void {
     const pane = this.pane(paneId);
     const task = pane && this.collaboration?.getTaskForTab?.(pane.tab_id);
@@ -1059,10 +1086,10 @@ export class Controller implements vscode.Disposable {
   ): Promise<void> {
     const pane = this.pane(paneId);
     if (!pane) throw new Error(t("This pane is closed."));
-    this.assertPlannerWritable(paneId);
+    this.assertWritable(paneId);
     // Pending/edited/cancelled messages remain queue state; only delivered text becomes a user request.
     await this.openTask(pane.tab_id).catch(() => undefined);
-    this.assertPlannerWritable(paneId);
+    this.assertWritable(paneId);
     const message: QueuedMessage = {
       id: this.nextQueueId++,
       text,
@@ -1109,7 +1136,7 @@ export class Controller implements vscode.Disposable {
 
   /** 把佇列中的訊息立刻送出（插入正在進行的回合）。 */
   async insertQueued(paneId: string, id: number): Promise<void> {
-    this.assertPlannerWritable(paneId);
+    this.assertWritable(paneId);
     const item = this.queues.get(paneId)?.find((entry) => entry.id === id);
     if (!item) return;
     await this.deliverQueued(paneId, item, false, true);
@@ -1120,11 +1147,11 @@ export class Controller implements vscode.Disposable {
     for (const [paneId, queue] of this.queues) {
       if (!queue.length || this.delivering.has(paneId)) continue;
       const pane = this.pane(paneId);
-      if (this.plannerReadOnly(paneId)) continue;
+      if (this.plannerReadOnly(paneId) || this.nativeTerminals?.hasActive(paneId)) continue;
       const item = queue[0];
       if (pane?.shell || pane?.agent_status !== 'idle' || item.uncertain || item.autoPaused || !sameQueueTarget(item.target, queueTarget(pane))) continue;
       void this.deliverQueued(paneId, item, true).catch((error) => {
-        if (!['status_mismatch', 'blocked'].includes((error as { code?: string }).code ?? '')) this.post({ type: 'error', text: describe(error) });
+        if (!['status_mismatch', 'blocked', 'planner_read_only', 'native_occupied'].includes((error as { code?: string }).code ?? '')) this.post({ type: 'error', text: describe(error) });
       });
     }
   }
@@ -1141,7 +1168,7 @@ export class Controller implements vscode.Disposable {
   }
 
   private async deliverQueued(paneId: string, item: QueuedMessage, idleOnly: boolean, omitModel = false): Promise<void> {
-    this.assertPlannerWritable(paneId);
+    this.assertWritable(paneId);
     if (item.uncertain) throw new Error(t("Delivery is unconfirmed. Inspect the terminal before sending the message again."));
     const pane = this.pane(paneId);
     if (!sameQueueTarget(item.target, queueTarget(pane))) throw new Error(t("The terminal session has changed. Copy the message into the current session if you still want to send it."));
@@ -1175,7 +1202,7 @@ export class Controller implements vscode.Disposable {
     paneId: string, text: string, model?: string, effort?: string,
     options: Partial<QueueTarget> & { idleOnly?: boolean } = {},
   ): Promise<void> {
-    this.assertPlannerWritable(paneId);
+    this.assertWritable(paneId);
     const pane = this.pane(paneId);
     if (!pane) throw new Error(t("This pane is closed."));
     const task = this.collaboration?.getTaskForTab(pane.tab_id);
@@ -1244,39 +1271,34 @@ export class Controller implements vscode.Disposable {
     const pane = this.pane(paneId);
     if (!pane) throw new Error(t("This pane is closed."));
     this.terminalSubscribed = paneId;
-    if (this.terminalStream?.paneId === paneId) {
-      // 已訂閱同一 pane（例如重複的 subscribe）：不重複附接。observe 變更由呼叫端先 unsubscribe 再 subscribe。
-      return;
-    }
+    const generation = ++this.terminalGeneration;
+    const mode: 'readonly' | 'interactive' = observe ? 'readonly' : 'interactive';
+    // 同一 pane 同模式已有活串流 → 不重複附接。
+    if (this.terminalStream?.paneId === paneId && this.terminalStream.mode === mode) return;
     this.teardownTerminalStream();
     const { cols, rows } = await this.client.terminalSize(paneId).catch(() => ({ cols: 80, rows: 24 }));
     let stream: AttachStream;
     try {
       stream = await this.client.attach(paneId, { cols, rows, observe });
     } catch (error) {
-      this.terminalSubscribed = null;
+      if (this.terminalGeneration === generation) this.terminalSubscribed = null;
       this.post({ type: 'terminalFrame', paneId, seq: 1, close: describe(error) });
       throw error;
     }
-    // 同 pane 可能在 await 期間被切走或重訂。
-    if (this.terminalSubscribed !== paneId) {
+    // 晚到的舊附接（同 pane 競態或已切走）：直接丟棄並關閉，不覆蓋新串流。
+    if (this.terminalSubscribed !== paneId || this.terminalGeneration !== generation) {
       stream.close();
       return;
     }
-    this.terminalStream = { paneId, stream, seq: 0, pendingBytes: new Map(), identity: paneIdentity(pane) };
-    stream.onData((data) => this.forwardTerminalData(paneId, data));
-    stream.onResize((c, r) => {
-      const ts = this.terminalStream;
-      if (!ts || ts.paneId !== paneId) return;
-      const seq = ts.seq + 1;
-      ts.seq = seq;
-      this.post({ type: 'terminalFrame', paneId, seq, cols: c, rows: r });
-    });
-    stream.onClose((reason) => this.handleTerminalStreamClose(paneId, reason));
+    this.terminalStream = {
+      paneId, stream, seq: 0, pendingBytes: new Map(),
+      identity: paneIdentity(pane), generation, mode, ackedSeq: 0,
+    };
+    stream.onData((data) => this.forwardTerminalData(paneId, generation, data));
+    stream.onResize((c, r) => this.forwardTerminalResize(paneId, generation, c, r));
+    stream.onClose((reason) => this.handleTerminalStreamClose(paneId, generation, reason));
     // 先套尺寸（reset），後續 DATA（first paint）依序到達。
-    const seq = this.terminalStream.seq + 1;
-    this.terminalStream.seq = seq;
-    this.post({ type: 'terminalFrame', paneId, seq, reset: true, cols, rows });
+    this.pushTerminalFrame(paneId, generation, { reset: true, cols, rows });
   }
 
   /** webview 關閉抽屜或切走 pane 時釋放串流。 */
@@ -1291,29 +1313,31 @@ export class Controller implements vscode.Disposable {
     this.teardownTerminalStream();
   }
 
-  /** 已寫入 xterm 的位元組回報：累計 credit 推進背壓。 */
+  /** 已連續寫入 xterm 的 seq 回報：只累計清除連續 seq（跳號不清），推進背壓 CREDIT。 */
   terminalAck(paneId: string, seq: number): void {
     const ts = this.terminalStream;
-    if (!ts || ts.paneId !== paneId) return;
+    if (!ts || ts.paneId !== paneId || seq <= ts.ackedSeq) return;
     let bytes = 0;
-    for (const [s, n] of ts.pendingBytes) {
-      if (s <= seq) {
-        bytes += n;
-        ts.pendingBytes.delete(s);
-      }
+    for (let s = ts.ackedSeq + 1; s <= seq; s++) {
+      const n = ts.pendingBytes.get(s);
+      if (n === undefined) break; // 跳號：停止，不清後續
+      bytes += n;
+      ts.pendingBytes.delete(s);
+      ts.ackedSeq = s;
     }
     if (bytes > 0) ts.stream.credit(bytes);
   }
 
   /**
    * xterm 打字透傳。共用寫入權限與互斥：
-   * - 投遞中或原生終端機占用時暫停（避免雙 client 同時操作同一回合）；
-   * - 協作唯讀（plannerReadOnly）時拒收；
+   * - 只接受「目前 pane + 訂閱代次 + 串流實例」吻合的輸入；
+   * - 投遞中或原生終端機占用時暫停；協作唯讀拒收；唯讀串流拒收；
    * - 附接後 session 身分已變（restarted）時拒收，等重連。
    */
   async terminalInput(paneId: string, data: string): Promise<void> {
     const ts = this.terminalStream;
-    if (!ts || ts.paneId !== paneId) return;
+    if (!ts || ts.paneId !== paneId || this.openPaneId !== paneId) return;
+    if (ts.mode !== 'interactive') return;
     const pane = this.pane(paneId);
     if (!pane) return;
     if (this.delivering.has(paneId) || this.nativeTerminals.hasActive(paneId)) return;
@@ -1337,18 +1361,31 @@ export class Controller implements vscode.Disposable {
     this.nativeTerminals.open(paneId, pane.label ?? pane.name ?? pane.agent ?? undefined);
   }
 
-  private forwardTerminalData(paneId: string, data: string): void {
+  /** 統一推送 terminalFrame：每個 seq 都登記 pendingBytes（非 data 為 0），供連續 credit 清除。 */
+  private pushTerminalFrame(
+    paneId: string,
+    generation: number,
+    fields: { reset?: boolean; cols?: number; rows?: number; data?: string; close?: string },
+  ): void {
     const ts = this.terminalStream;
-    if (!ts || ts.paneId !== paneId) return;
+    if (!ts || ts.paneId !== paneId || ts.generation !== generation) return;
     const seq = ts.seq + 1;
     ts.seq = seq;
-    ts.pendingBytes.set(seq, Buffer.byteLength(data, 'utf8'));
-    this.post({ type: 'terminalFrame', paneId, seq, data });
+    ts.pendingBytes.set(seq, fields.data ? Buffer.byteLength(fields.data, 'utf8') : 0);
+    this.post({ type: 'terminalFrame', paneId, seq, ...fields });
   }
 
-  private handleTerminalStreamClose(paneId: string, reason?: string): void {
+  private forwardTerminalData(paneId: string, generation: number, data: string): void {
+    this.pushTerminalFrame(paneId, generation, { data });
+  }
+
+  private forwardTerminalResize(paneId: string, generation: number, cols: number, rows: number): void {
+    this.pushTerminalFrame(paneId, generation, { cols, rows });
+  }
+
+  private handleTerminalStreamClose(paneId: string, generation: number, reason?: string): void {
     const ts = this.terminalStream;
-    if (!ts || ts.paneId !== paneId) return;
+    if (!ts || ts.paneId !== paneId || ts.generation !== generation) return; // 舊串流關閉：忽略
     this.terminalStream = null;
     this.post({ type: 'terminalFrame', paneId, seq: ts.seq + 1, close: reason ?? '' });
     // 串流因 loss/restarted 結束：若 webview 仍訂閱此 pane，自動重連。
@@ -1487,6 +1524,7 @@ export class Controller implements vscode.Disposable {
 
   /** 在確認畫面選擇第 number 個選項：用方向鍵移動再按 Enter。 */
   async chooseOption(paneId: string, number: number): Promise<void> {
+    this.assertWritable(paneId);
     const identity = queueTarget(this.pane(paneId));
     if (!identity) throw new Error(t("The agent session could not be verified."));
     for (let step = 0; step < 20; step++) {
@@ -1580,6 +1618,7 @@ export class Controller implements vscode.Disposable {
   }
 
   async interrupt(paneId: string): Promise<void> {
+    this.assertWritable(paneId);
     await this.client.interrupt(paneId, queueTarget(this.pane(paneId)));
   }
 

@@ -10,6 +10,7 @@
 // - 背壓：串流起始 256 KiB credit，viewer 送出 CREDIT 回報已寫出的位元組；落後 >4 MiB 會被重繪。
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { t } from '../l10n.ts';
 import { HerdrError, homePath, resolveExecutable, type CoreIdentity, type HerdrConnectionOptions } from './client.ts';
 
@@ -64,6 +65,11 @@ export class AttachStream {
   private resizeCb: ((cols: number, rows: number) => void) | undefined;
   private closeCb: ((reason?: string) => void) | undefined;
   private closed = false;
+  private closeReason: string | undefined;
+  /** 跨訊框 UTF-8 解碼器（多位元組字元可能被切成兩個 DATA frame）。 */
+  private readonly decoder = new StringDecoder('utf8');
+  /** 在 onData 註冊前收到的資料先緩衝，避免首屏被丟。 */
+  private buffered = '';
 
   constructor(
     private readonly conn: FramedConnection,
@@ -102,13 +108,27 @@ export class AttachStream {
     this.conn.sendFrame(this.channel, FRAME_CREDIT, payload);
   }
 
-  onData(cb: (data: string) => void): void { this.dataCb = cb; }
+  onData(cb: (data: string) => void): void {
+    this.dataCb = cb;
+    if (this.buffered) {
+      const pending = this.buffered;
+      this.buffered = '';
+      cb(pending);
+    }
+  }
+
   onResize(cb: (cols: number, rows: number) => void): void { this.resizeCb = cb; }
-  onClose(cb: (reason?: string) => void): void { this.closeCb = cb; }
+
+  onClose(cb: (reason?: string) => void): void {
+    this.closeCb = cb;
+    if (this.closed) cb(this.closeReason);
+  }
 
   // ---- 由 FramedConnection 呼叫 ----
   receiveData(payload: Buffer): void {
-    this.dataCb?.(payload.toString('utf8'));
+    const text = this.decoder.write(payload);
+    if (this.dataCb) this.dataCb(text);
+    else this.buffered += text;
   }
 
   receiveResize(cols: number, rows: number): void {
@@ -118,6 +138,12 @@ export class AttachStream {
   receiveClose(reason?: string): void {
     if (this.closed) return;
     this.closed = true;
+    this.closeReason = reason;
+    const tail = this.decoder.end();
+    if (tail) {
+      if (this.dataCb) this.dataCb(tail);
+      else this.buffered += tail;
+    }
     this.conn.detachStream(this.channel);
     this.closeCb?.(reason);
   }
@@ -130,6 +156,8 @@ export class FramedConnection {
   private mode: 'plain' | 'framed' = 'plain';
   private pending = new Map<number, PendingCall>();
   private streams = new Map<number, AttachStream>();
+  /** 串流尚未註冊（RPC 回覆與首屏 DATA 同 chunk 到達）時，先緩衝訊框。 */
+  private pendingStreamFrames = new Map<number, { kind: number; payload: Buffer }[]>();
   private nextId = 1;
   private stderr = '';
   private started = false;
@@ -174,6 +202,12 @@ export class FramedConnection {
     }
     const stream = new AttachStream(this, result.channel, result);
     this.streams.set(result.channel, stream);
+    // 首屏/RESIZE/CLOSE 可能在串流註冊前已抵達：依序重播。
+    const buffered = this.pendingStreamFrames.get(result.channel);
+    if (buffered) {
+      this.pendingStreamFrames.delete(result.channel);
+      for (const frame of buffered) this.deliverStreamFrame(stream, frame.kind, frame.payload);
+    }
     return stream;
   }
 
@@ -342,7 +376,17 @@ export class FramedConnection {
     }
     if (channel === 0) return;
     const stream = this.streams.get(channel);
-    if (!stream) return;
+    if (!stream) {
+      // 串流尚未註冊：緩衝，等 attach() 建立 AttachStream 後重播。
+      const list = this.pendingStreamFrames.get(channel) ?? [];
+      list.push({ kind, payload });
+      this.pendingStreamFrames.set(channel, list);
+      return;
+    }
+    this.deliverStreamFrame(stream, kind, payload);
+  }
+
+  private deliverStreamFrame(stream: AttachStream, kind: number, payload: Buffer): void {
     if (kind === FRAME_DATA) {
       stream.receiveData(payload);
     } else if (kind === FRAME_CLOSE) {

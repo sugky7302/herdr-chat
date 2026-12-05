@@ -39,6 +39,8 @@ export interface TaskHost {
   newAgent(tabId: string): void;
   /** 這個 agent 的輸入框裡有還沒送出的訊息時，回傳表示草稿的圖示。 */
   draftMark(paneId: string): HTMLElement | null;
+  /** 從對話頁切到協作/記憶內頁時通知，讓呼叫端釋放終端機抽屜。 */
+  onChatLeave?(): void;
 }
 
 interface HandoffDraft {
@@ -391,6 +393,7 @@ export class TaskView {
       this.recordsKey = this.dispatchKey = '';
       this.content!.replaceChildren();
       this.host.send({ type: 'openPane', paneId: null });
+      this.host.onChatLeave?.();
       if (page === 'collaboration') this.content!.append(h('div', { class: 'task-dispatch' }), h('div', { class: 'task-records' }));
     }
     if (page === 'collaboration') this.renderCollaboration();

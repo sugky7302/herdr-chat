@@ -105,6 +105,14 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
     view.webview.options = { enableScripts: true, localResourceRoots: [dist] };
     view.webview.html = this.html(view.webview, dist);
     view.webview.onDidReceiveMessage((message: FromWebview) => void this.handle(message));
+    view.onDidChangeVisibility(() => {
+      if (!view.visible) {
+        // 隱藏時釋放 framed 串流；重新可見時由 webview resubscribe。
+        this.controller.releaseTerminal();
+      } else {
+        this.post({ type: 'webviewVisible' });
+      }
+    });
     view.onDidDispose(() => {
       if (this.view === view) { this.view = undefined; this.webviewReady = false; }
       // webview 被銷毀/隱藏時釋放終端機訂閱，避免主機端串流外洩。

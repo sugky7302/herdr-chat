@@ -70,7 +70,7 @@ test('activation reads vscode.env.language before controller setup and passes th
         onDidReceiveMessage(handler: any) { state.receive = handler; },
         postMessage(message: any) { state.posted.push(message); },
       };
-      state.provider.resolveWebviewView({ webview, onDidDispose() {} });
+      state.provider.resolveWebviewView({ webview, onDidDispose() {}, onDidChangeVisibility() { return { dispose() {} }; }, visible: true });
       assert.deepEqual(state.focusedCommands, ['herdr.chat.focus']);
       assert.equal(state.posted.length, 0);
       state.receive({ type: 'ready' });

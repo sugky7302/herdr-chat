@@ -3,6 +3,7 @@ export const hostMessages: Record<string, string> = {
   "(detached) {0}": "（detached）{0}",
   "A message is already being sent to this terminal.": "正在向這個終端機送出訊息。",
   "A message is already being sent to this terminal. Wait for it to finish before opening the terminal.": "正在向這個終端機送出訊息，請等它完成後再開啟終端機。",
+  "This pane is open in a VS Code terminal. Close or detach it before sending from the sidebar.": "此 pane 已在 VS Code 終端機開啟，請先關閉或卸離，再從側邊欄送出。",
   "A planner handoff is in progress. The previous planning turn is paused.": "規劃者正在交接，原規劃回合已暫停。",
   "Agent preset {0} does not provide a verifiable session for collaboration.": "agent 選項 {0} 無法提供已驗證的協作工作階段。",
   "Attach": "附加",
