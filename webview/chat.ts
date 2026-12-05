@@ -2,8 +2,9 @@
 
 import { getIntlLocale, t } from '../src/l10n.ts';
 import { shortModel } from '../src/modelName';
-import type { AgentView, ChatMessage, CompletionItem, FromWebview, PresetView, Transcript } from '../src/shared';
-import { renderMarkdown } from './markdown';
+import type { AgentView, ChatMessage, CompletionItem, FromWebview, PresetView, Transcript, TranscriptPatch } from '../src/shared';
+import { isUnifiedDiff, renderCodeBlock, renderDiffBlock, renderMarkdown } from './markdown';
+import type { TerminalDrawer } from './terminalDrawer';
 
 type Child = Node | string | null | undefined | false;
 
@@ -15,6 +16,7 @@ export interface ChatHost {
   agent(paneId: string): AgentView | undefined;
   preset(agent: AgentView | undefined): PresetView | undefined;
   drafts: Record<string, Draft>;
+  terminalDrawer: TerminalDrawer;
   saveMemory?(paneId: string, message: ChatMessage, messageIndex: number, selectedText?: string): void;
   readOnly?(paneId: string): string | undefined;
 }
@@ -58,6 +60,74 @@ const MAX_DROP_BYTES = 25 * 1024 * 1024;
 /** 「傳送中」訊息最多顯示的時間。 */
 const PENDING_MS = 15000;
 
+interface TurnItem {
+  message: ChatMessage;
+  index: number;
+}
+
+interface RenderedPlainMessage {
+  kind: 'assistant' | 'terminal';
+  body: HTMLElement;
+  actions?: HTMLElement;
+  messageRef: { message: ChatMessage; index: number };
+  text: string;
+}
+
+interface RenderedCommandGroup {
+  el: HTMLDetailsElement;
+  summary: HTMLElement;
+  summarySig: string;
+  listSig: string;
+}
+
+interface RenderedAssistantTurn {
+  kind: 'assistantTurn';
+  el: HTMLElement;
+  content: HTMLElement;
+  sig: string;
+  hasTools: boolean;
+  plainMsgs: Map<string, RenderedPlainMessage>;
+  outerDetails?: HTMLDetailsElement;
+  outerSummary?: HTMLElement;
+  outerSummarySig?: string;
+  logBody?: HTMLElement;
+  logBodySig?: string;
+  cmdGroups?: Map<string, RenderedCommandGroup>;
+}
+
+interface RenderedSimpleNode {
+  kind: 'notice' | 'pending' | 'thinking';
+  el: HTMLElement;
+  sig: string;
+}
+
+type RenderedChildNode = RenderedAssistantTurn | RenderedSimpleNode;
+
+interface RenderedExchange {
+  kind: 'exchange';
+  el: HTMLElement;
+  userEl: HTMLElement;
+  userSig: string;
+  userMsgRef: { message: ChatMessage; index: number };
+  children: Map<string, RenderedChildNode>;
+}
+
+type RenderedTopNode = RenderedExchange | RenderedChildNode;
+
+type DesiredChildBlock =
+  | { kind: 'notice'; key: string; message: ChatMessage; index: number }
+  | { kind: 'assistantTurn'; key: string; items: TurnItem[]; userText: string; userTs?: number; turnStart: number };
+
+type DesiredTopBlock =
+  | { kind: 'exchange'; key: string; user: TurnItem; children: DesiredChildBlock[] }
+  | DesiredChildBlock
+  | { kind: 'pending'; key: string; item: { text: string; attachments?: string[]; at: number } }
+  | { kind: 'thinking'; key: 'thinking' };
+
+function messageKey(message: ChatMessage, index: number): string {
+  return message.id ? message.id : `idx:${index}:${message.role}`;
+}
+
 export class ChatView {
   transcript: Transcript | null = null;
   readonly screenOpen = new Set<string>();
@@ -69,7 +139,11 @@ export class ChatView {
   private composer: HTMLElement | null = null;
   private scrollButton: HTMLElement | null = null;
   private composerKey = '';
-  private bodyKey = '';
+  private slotKeys = { mode: '', dialog: '', queue: '', chips: '', toolbar: '' };
+  private lastRevision = -1;
+  private resyncRequestedPane: string | null = null;
+  private topNodes = new Map<string, RenderedTopNode>();
+  private loadingEl: HTMLElement | null = null;
   private input: HTMLTextAreaElement | null = null;
   private composingElement: HTMLTextAreaElement | null = null;
   private composerParts: { dialog: HTMLElement; queue: HTMLElement; mode: HTMLElement; chips: HTMLElement; toolbar: HTMLElement; form: HTMLFormElement } | null = null;
@@ -106,10 +180,13 @@ export class ChatView {
       this.completion = null;
       this.actionMenuOpen = false;
       this.actionMenuQuery = '';
+      this.resyncRequestedPane = null;
     }
     this.paneId = paneId;
     this.composerKey = '';
-    this.bodyKey = '';
+    this.slotKeys = { mode: '', dialog: '', queue: '', chips: '', toolbar: '' };
+    this.topNodes.clear();
+    this.loadingEl = null;
     this.input = null;
     this.composingElement = null;
     this.composerParts = null;
@@ -117,6 +194,7 @@ export class ChatView {
     const keepScroll = previous && !this.stickToBottom ? previous.scrollTop : null;
     this.messages = h('div', { class: 'messages', role: 'log', 'aria-live': 'polite' });
     this.messages.addEventListener('scroll', () => this.onScroll());
+    this.messages.addEventListener('click', (event) => this.onFileLinkClick(event));
     this.scrollButton = h(
       'button',
       {
@@ -136,7 +214,7 @@ export class ChatView {
       if (this.stickToBottom) this.scrollToBottom();
       else if (keepScroll !== null) messages.scrollTop = keepScroll;
     });
-    return [wrap, this.composer];
+    return [wrap, this.host.terminalDrawer.root, this.composer];
   }
 
   /** 更新目前窗格的內容，不重建聊天區。 */
@@ -144,26 +222,122 @@ export class ChatView {
     this.renderBody();
   }
 
+  private prunePending(paneId: string, transcript: Transcript): boolean {
+    const list = this.pending[paneId];
+    if (!list?.length) return false;
+    const seen = transcript.messages.filter((m) => m.role === 'user').map((m) => m.text);
+    const queued = (transcript.queue ?? []).map((item) => item.text);
+    const now = Date.now();
+    // 紀錄中出現、已進入佇列，或超過 15 秒的「傳送中」訊息都移除，避免同一則訊息顯示兩次。
+    const next = list.filter(
+      (item) =>
+        now - item.at < PENDING_MS &&
+        !queued.includes(item.text) &&
+        !seen.some((existing) => existing.includes(item.text.trim())),
+    );
+    this.pending[paneId] = next;
+    return next.length !== list.length;
+  }
+
+  private requestTranscriptResync(paneId: string): void {
+    if (this.resyncRequestedPane === paneId) return;
+    this.resyncRequestedPane = paneId;
+    this.host.send({ type: 'openPane', paneId });
+  }
+
   setTranscript(next: Transcript): void {
-    const list = this.pending[next.paneId];
-    if (list?.length) {
-      const seen = next.messages.filter((m) => m.role === 'user').map((m) => m.text);
-      const queued = (next.queue ?? []).map((item) => item.text);
-      const now = Date.now();
-      // 紀錄中出現、已進入佇列，或超過 15 秒的「傳送中」訊息都移除，避免同一則訊息顯示兩次。
-      this.pending[next.paneId] = list.filter(
-        (item) =>
-          now - item.at < PENDING_MS &&
-          !queued.includes(item.text) &&
-          !seen.some((existing) => existing.includes(item.text.trim())),
-      );
-    }
+    this.prunePending(next.paneId, next);
     this.transcript = next;
+    this.lastRevision = 0;
+    this.resyncRequestedPane = null;
     this.renderBody();
+  }
+
+  /**
+   * 增量套用 transcriptPatch：
+   * - 嚴格驗證 revision 連續性（必須等於 lastRevision + 1）與 updateLast 目標 id；
+   * - 任何缺號或目標失配都不覆蓋現有訊息，改向 host 要求新的完整快照；
+   * - 支援以 null 明確清除 meta 欄位（避免 JSON 序列化省略 undefined 造成舊值殘留）。
+   */
+  applyPatch(patch: TranscriptPatch): void {
+    if (!this.transcript || this.transcript.paneId !== patch.paneId) {
+      if (this.paneId === patch.paneId) this.requestTranscriptResync(patch.paneId);
+      return;
+    }
+    if (patch.revision <= this.lastRevision) return;
+    if (patch.revision !== this.lastRevision + 1) {
+      this.requestTranscriptResync(patch.paneId);
+      return;
+    }
+    if (patch.updateLast) {
+      const lastIdx = this.transcript.messages.length - 1;
+      if (lastIdx < 0 || !patch.updateLast.id || this.transcript.messages[lastIdx].id !== patch.updateLast.id) {
+        this.requestTranscriptResync(patch.paneId);
+        return;
+      }
+    }
+    this.lastRevision = patch.revision;
+
+    let messagesChanged = false;
+    if (patch.updateLast) {
+      const lastIdx = this.transcript.messages.length - 1;
+      this.transcript.messages[lastIdx] = { ...patch.updateLast };
+      messagesChanged = true;
+    }
+    if (patch.append?.length) {
+      this.transcript.messages.push(...patch.append.map((item) => ({ ...item })));
+      messagesChanged = true;
+    }
+
+    let metaChanged = false;
+    let onlyUsageChanged = false;
+    if (patch.meta) {
+      const meta = patch.meta;
+      const keys = Object.keys(meta) as (keyof typeof meta)[];
+      onlyUsageChanged = keys.length === 1 && keys[0] === 'usage' && meta.usage != null;
+      if ('model' in meta) this.transcript.model = meta.model ?? undefined;
+      if ('effort' in meta) this.transcript.effort = meta.effort ?? undefined;
+      if ('usage' in meta) this.transcript.usage = meta.usage ?? undefined;
+      if ('queue' in meta) this.transcript.queue = meta.queue;
+      if ('dialog' in meta) this.transcript.dialog = meta.dialog && meta.dialog.length ? meta.dialog : undefined;
+      if ('dialogTitle' in meta) this.transcript.dialogTitle = meta.dialogTitle ?? undefined;
+      if ('dialogQuestion' in meta) this.transcript.dialogQuestion = meta.dialogQuestion ?? undefined;
+      if ('screen' in meta) this.transcript.screen = meta.screen ?? undefined;
+      metaChanged = keys.length > 0;
+    }
+
+    const pendingChanged = this.prunePending(patch.paneId, this.transcript);
+    if (this.paneId !== patch.paneId || !this.messages) return;
+
+    const stick = this.stickToBottom;
+    const scrollTop = this.messages.scrollTop;
+    if (messagesChanged || pendingChanged) this.reconcileMessages();
+    if (metaChanged) {
+      if (onlyUsageChanged && this.patchUsageInPlace(this.transcript)) {
+        // 僅用量變動時原地更新 .usage 徽章，不動工具列與已開啟的下拉選單。
+      } else {
+        this.renderComposer();
+      }
+    }
+    if (this.messages.isConnected) {
+      if (stick) this.scrollToBottom();
+      else this.messages.scrollTop = scrollTop;
+    }
+    this.scrollButton?.classList.toggle('visible', !stick);
+  }
+
+  private patchUsageInPlace(transcript: Transcript): boolean {
+    if (!this.composerParts || !transcript.usage) return false;
+    const existing = this.composerParts.toolbar.querySelector<HTMLElement>('.usage');
+    if (!existing) return false;
+    existing.replaceWith(this.renderUsage(transcript));
+    return true;
   }
 
   clearTranscript(): void {
     this.transcript = null;
+    this.lastRevision = -1;
+    this.resyncRequestedPane = null;
   }
 
   finishQueueEdit(paneId: string, id: number, error?: string): void {
@@ -237,6 +411,22 @@ export class ChatView {
     this.scrollButton?.classList.remove('visible');
   }
 
+  /** 點擊 markdown 或 tool card 中的檔案路徑連結，請 host 開啟並跳行。 */
+  private onFileLinkClick(event: Event): void {
+    const target = (event.target as Element | null)?.closest?.('.file-link');
+    if (!target || !this.paneId) return;
+    const path = target.getAttribute('data-path');
+    if (!path) return;
+    const lineText = target.getAttribute('data-line');
+    const line = lineText ? Number(lineText) : undefined;
+    this.host.send({
+      type: 'openFile',
+      paneId: this.paneId,
+      path,
+      ...(line !== undefined && Number.isFinite(line) ? { line } : {}),
+    });
+  }
+
   // ---------- 訊息 ----------
 
   /** 在重建訊息前保存原生 details 狀態，不依賴非同步的 toggle 事件。 */
@@ -253,36 +443,9 @@ export class ChatView {
 
   private renderBody(): void {
     if (!this.paneId || !this.messages) return;
-    const paneId = this.paneId;
-    const { h } = this.host;
     const stick = this.stickToBottom;
     const scrollTop = this.messages.scrollTop;
-    const items: HTMLElement[] = [];
-    const transcript = this.transcript?.paneId === paneId ? this.transcript : null;
-    const agent = this.host.agent(paneId);
-    const key = JSON.stringify([transcript?.source, transcript?.messages, this.pending[paneId], agent?.status, agent?.label, agent?.name, agent?.kind]);
-    if (key !== this.bodyKey) {
-      const focusedTool = this.rememberToolGroups();
-      this.bodyKey = key;
-      if (!transcript) {
-        items.push(h('div', { class: 'muted pad' }, h('span', { class: 'spinner' }), t("Loading conversation…")));
-      } else {
-        const turns = this.renderTurns(transcript.messages, agent);
-        items.push(...turns);
-        for (const item of this.pending[paneId] ?? []) items.push(this.renderUser(item.text, true, item.attachments));
-        const hasThinkingHeader = turns.some((node) => node.querySelector('.turn-log.active'));
-        if (agent?.status === 'working' && items.length > 0 && !hasThinkingHeader) {
-          items.push(h('div', { class: 'thinking' }, h('span', { class: 'spinner' }), t("Working…")));
-        }
-      }
-      this.messages.replaceChildren(...this.groupExchanges(items));
-      if (focusedTool) {
-        for (const group of this.messages.querySelectorAll<HTMLElement>('.tool-group')) {
-          if (group.dataset.toolKey === focusedTool) group.querySelector('summary')?.focus({ preventScroll: true });
-        }
-      }
-      this.syncThinkingTimer();
-    }
+    this.reconcileMessages();
     this.renderComposer();
     if (this.messages.isConnected) {
       if (stick) this.scrollToBottom();
@@ -292,255 +455,200 @@ export class ChatView {
   }
 
   /**
-   * 把每則使用者訊息與後面的回覆包成一組。
-   * 使用者訊息在組內用 sticky 固定，捲動回覆時問題會停在上方，捲到下一組時換成下一個問題。
+   * 增量比對並更新 .messages DOM：
+   * - 僅在尚未載入 transcript（loading）時顯示佔位節點；
+   * - 已有訊息時依穩定 block key / message.id 原地新增或修補，不整棵 replaceChildren。
    */
-  private groupExchanges(items: HTMLElement[]): HTMLElement[] {
+  private reconcileMessages(): void {
+    if (!this.paneId || !this.messages) return;
+    const paneId = this.paneId;
     const { h } = this.host;
-    const out: HTMLElement[] = [];
-    let group: HTMLElement | null = null;
-    for (const item of items) {
-      if (item.classList.contains('user')) {
-        group = h('div', { class: 'exchange' }, item);
-        const bubble = item.querySelector<HTMLElement>('.bubble');
-        const exchange = group;
-        // 問題固定在上方時，點一下會捲回這個問題的開頭。
-        bubble?.addEventListener('click', () => {
-          if (!this.messages || window.getSelection()?.toString()) return;
-          const offset = exchange.getBoundingClientRect().top - this.messages.getBoundingClientRect().top;
-          if (offset >= -1) return;
-          this.messages.scrollTo({ top: this.messages.scrollTop + offset, behavior: 'smooth' });
-        });
-        out.push(group);
-      } else if (group) {
-        group.append(item);
-      } else {
-        out.push(item);
-      }
-    }
-    return out;
-  }
+    const transcript = this.transcript?.paneId === paneId ? this.transcript : null;
+    const agent = this.host.agent(paneId);
 
-  /**
-   * 把連續的助理文字與工具呼叫合併成一個回覆區塊。
-   * 回合有工具呼叫時，外層摺疊顯示處理耗時，內層再把連續指令摺疊。
-   */
-  private renderTurns(messages: ChatMessage[], agent: AgentView | undefined): HTMLElement[] {
-    const { h } = this.host;
-    const out: HTMLElement[] = [];
+    if (!transcript) {
+      if (!this.loadingEl || !this.loadingEl.isConnected) {
+        this.topNodes.clear();
+        this.loadingEl = h('div', { class: 'muted pad' }, h('span', { class: 'spinner' }), t("Loading conversation…"));
+        this.messages.replaceChildren(this.loadingEl);
+      }
+      this.syncThinkingTimer();
+      return;
+    }
+
+    if (this.loadingEl) {
+      this.loadingEl.remove();
+      this.loadingEl = null;
+    }
+
+    const focusedTool = this.rememberToolGroups();
+    const desired = this.buildLogicalBlocks(transcript, agent, paneId);
+    const messages = transcript.messages;
+    const lastUser = messages.reduce((last, message, index) => (message.role === 'user' ? index : last), -1);
+    const lastIndex = messages.length - 1;
     const agentName = agent?.label || agent?.name || agent?.kind || 'agent';
     const working = agent?.status === 'working';
     const finished = agent?.status === 'idle' || agent?.status === 'done' || agent?.status === 'shell';
-    const lastUser = messages.reduce((last, message, index) => (message.role === 'user' ? index : last), -1);
     const occurrences = new Map<string, number>();
-    let userText = '';
-    let userTimestamp: number | undefined;
-    const lastIndex = messages.length - 1;
 
-    interface TurnItem {
-      message: ChatMessage;
-      index: number;
+    const nextKey = (identity: string) => {
+      const occurrence = occurrences.get(identity) ?? 0;
+      occurrences.set(identity, occurrence + 1);
+      return JSON.stringify([identity, occurrence]);
+    };
+
+    const desiredKeys = new Set<string>();
+    const orderedEls: HTMLElement[] = [];
+
+    for (const block of desired) {
+      desiredKeys.add(block.key);
+      if (block.kind === 'exchange') {
+        const node = this.reconcileExchange(block, {
+          agent, agentName, working, finished, lastUser, lastIndex, nextKey,
+        });
+        this.topNodes.set(block.key, node);
+        orderedEls.push(node.el);
+      } else if (block.kind === 'assistantTurn' || block.kind === 'notice') {
+        const prev = this.topNodes.get(block.key);
+        const node = this.reconcileChildBlock(
+          block,
+          prev && prev.kind !== 'exchange' ? prev : undefined,
+          { agent, agentName, working, finished, lastUser, lastIndex, nextKey },
+        );
+        if (prev && prev.el !== node.el) prev.el.replaceWith(node.el);
+        this.topNodes.set(block.key, node);
+        orderedEls.push(node.el);
+      } else if (block.kind === 'pending') {
+        const sig = JSON.stringify([block.item.text, block.item.attachments]);
+        const prev = this.topNodes.get(block.key);
+        if (prev && prev.kind === 'pending' && prev.sig === sig) {
+          orderedEls.push(prev.el);
+        } else {
+          const userEl = this.renderUser(block.item.text, true, block.item.attachments);
+          const wrap = this.wrapExchangeElement(userEl);
+          if (prev) prev.el.replaceWith(wrap);
+          const node: RenderedSimpleNode = { kind: 'pending', el: wrap, sig };
+          this.topNodes.set(block.key, node);
+          orderedEls.push(wrap);
+        }
+      } else if (block.kind === 'thinking') {
+        const sig = t("Working…");
+        const prev = this.topNodes.get(block.key);
+        if (prev && prev.kind === 'thinking' && prev.sig === sig) {
+          orderedEls.push(prev.el);
+        } else {
+          const el = h('div', { class: 'thinking' }, h('span', { class: 'spinner' }), sig);
+          if (prev) prev.el.replaceWith(el);
+          const node: RenderedSimpleNode = { kind: 'thinking', el, sig };
+          this.topNodes.set(block.key, node);
+          orderedEls.push(el);
+        }
+      }
     }
 
+    for (const [key, rendered] of this.topNodes) {
+      if (!desiredKeys.has(key)) {
+        rendered.el.remove();
+        this.topNodes.delete(key);
+      }
+    }
+
+    this.syncChildOrder(this.messages, orderedEls);
+
+    if (focusedTool) {
+      for (const group of this.messages.querySelectorAll<HTMLElement>('.tool-group')) {
+        if (group.dataset.toolKey === focusedTool) group.querySelector('summary')?.focus({ preventScroll: true });
+      }
+    }
+    this.syncThinkingTimer();
+  }
+
+  /** 將目標元素陣列以最小 DOM 異動對齊到 parent 的子節點順序（不呼叫 replaceChildren）。 */
+  private syncChildOrder(parent: HTMLElement, ordered: HTMLElement[], startAfter?: Node | null): void {
+    let cursor: ChildNode | null = startAfter ? startAfter.nextSibling : parent.firstChild;
+    for (const el of ordered) {
+      if (el === cursor) {
+        cursor = cursor.nextSibling;
+      } else {
+        parent.insertBefore(el, cursor);
+      }
+    }
+  }
+
+  private wrapExchangeElement(userEl: HTMLElement): HTMLElement {
+    const exchange = this.host.h('div', { class: 'exchange' }, userEl);
+    const bubble = userEl.querySelector<HTMLElement>('.bubble');
+    // 問題固定在上方時，點一下會捲回這個問題的開頭。
+    bubble?.addEventListener('click', () => {
+      if (!this.messages || window.getSelection()?.toString()) return;
+      const offset = exchange.getBoundingClientRect().top - this.messages.getBoundingClientRect().top;
+      if (offset >= -1) return;
+      this.messages.scrollTo({ top: this.messages.scrollTop + offset, behavior: 'smooth' });
+    });
+    return exchange;
+  }
+
+  private buildLogicalBlocks(transcript: Transcript, agent: AgentView | undefined, paneId: string): DesiredTopBlock[] {
+    const blocks: DesiredTopBlock[] = [];
+    let currentExchange: Extract<DesiredTopBlock, { kind: 'exchange' }> | null = null;
+    let userText = '';
+    let userTimestamp: number | undefined;
     let turnItems: TurnItem[] = [];
     let turnStart = -1;
     let turnUserText = '';
     let turnUserTs: number | undefined;
+    const keyCounts = new Map<string, number>();
 
-    const bindDetails = (identity: string, start: number, defaultOpen: boolean) => {
-      const occurrence = occurrences.get(identity) ?? 0;
-      occurrences.set(identity, occurrence + 1);
-      const groupKey = JSON.stringify([identity, occurrence]);
-      const previous = this.toolGroups.get(groupKey);
-      // 等待確認或暫時失去狀態時，保留展開內容，直到確認工作完成。
-      const active = start > lastUser && !finished && (previous ? previous.active : working || agent?.status === 'blocked');
-      const open = previous ? Boolean(previous.open && !(previous.active && !active)) : defaultOpen;
-      this.toolGroups.set(groupKey, { open, active });
-      return { groupKey, open };
+    const uniqueKey = (raw: string) => {
+      const count = keyCounts.get(raw) ?? 0;
+      keyCounts.set(raw, count + 1);
+      return count === 0 ? raw : `${raw}#${count}`;
     };
 
-    const renderCommandGroup = (tools: TurnItem[], turnUser: string, isTurnLast: boolean): HTMLDetailsElement => {
-      const first = tools[0];
-      const identity = JSON.stringify([this.paneId, this.transcript?.source, 'cmd', turnUser, first.message.tool, first.message.text]);
-      const { groupKey, open } = bindDetails(identity, first.index, false);
-      const list = h('div', { class: 'tool-list' });
-      for (const item of tools) {
-        const iconName = toolIconName(item.message.tool);
-        list.append(
-          h(
-            'div',
-            { class: 'tool', title: item.message.text },
-            this.host.icon(iconName),
-            h('span', { class: 'tool-name' }, item.message.tool ?? 'tool'),
-            h('span', { class: 'tool-text' }, toolSummary(item.message.tool, item.message.text)),
-          ),
-        );
-      }
-      const active = working && isTurnLast;
-      const summaryIcon = this.host.icon(groupIconName(tools.map((item) => item.message.tool)));
-      const label = commandGroupLabel(tools.map((item) => item.message));
-      const count = h(
-        'span',
-        { class: 'tool-count' },
-        ...(active
-          ? [h('span', { class: 'spinner' }), label]
-          : [summaryIcon, label]),
-      );
-      return h(
-        'details',
-        { class: `tool-group tool-command-group${active ? ' active' : ''}`, open, 'data-tool-key': groupKey },
-        h('summary', {}, count),
-        list,
-      );
+    const pushChild = (child: DesiredChildBlock) => {
+      if (currentExchange) currentExchange.children.push(child);
+      else blocks.push(child);
     };
 
     const flushTurn = () => {
       if (!turnItems.length) return;
-      const items = turnItems;
-      const start = turnStart;
-      const currentUserText = turnUserText;
-      const currentUserTs = turnUserTs;
+      const first = turnItems[0];
+      pushChild({
+        kind: 'assistantTurn',
+        key: uniqueKey(`turn:${messageKey(first.message, first.index)}`),
+        items: turnItems,
+        userText: turnUserText,
+        userTs: turnUserTs,
+        turnStart,
+      });
       turnItems = [];
       turnStart = -1;
-
-      const reply = h('div', { class: 'content' });
-      out.push(h('div', { class: 'turn assistant', 'aria-label': t("Reply from {0}", agentName) }, reply));
-
-      const hasTools = items.some((item) => item.message.role === 'tool');
-      if (!hasTools) {
-        for (const item of items) {
-          if (item.message.role === 'assistant') {
-            const body = h('div', { class: 'markdown' });
-            body.innerHTML = renderMarkdown(item.message.text);
-            reply.append(body);
-            this.appendMemoryAction(reply, item.message, item.index, body);
-          } else if (item.message.role === 'terminal') {
-            reply.append(h('pre', { class: 'terminal' }, item.message.text));
-          }
-        }
-        return;
-      }
-
-      // 找出最後一筆工具呼叫的位置；在它之後的助理回覆與終端機畫面放在外層摺疊區外，保持永遠可見。
-      let lastToolIdx = -1;
-      for (let i = items.length - 1; i >= 0; i--) {
-        if (items[i].message.role === 'tool') {
-          lastToolIdx = i;
-          break;
-        }
-      }
-
-      const firstTool = items.find((item) => item.message.role === 'tool')!;
-      const identity = JSON.stringify([this.paneId, this.transcript?.source, currentUserText, firstTool.message.tool, firstTool.message.text]);
-      const { groupKey, open } = bindDetails(identity, start, false);
-
-      const logBody = h('div', { class: 'turn-log-body' });
-      let toolBatch: TurnItem[] = [];
-      let toolSteps = 0;
-
-      const flushToolBatch = (batchEndIdx: number) => {
-        if (!toolBatch.length) return;
-        const isLast = items[batchEndIdx].index === lastIndex;
-        logBody.append(renderCommandGroup(toolBatch, currentUserText, isLast));
-        toolBatch = [];
-      };
-
-      for (let i = 0; i <= lastToolIdx; i++) {
-        const item = items[i];
-        if (item.message.role === 'tool') {
-          toolSteps++;
-          toolBatch.push(item);
-        } else {
-          flushToolBatch(i - 1);
-          if (item.message.role === 'assistant') {
-            const body = h('div', { class: 'markdown' });
-            body.innerHTML = renderMarkdown(item.message.text);
-            logBody.append(body);
-            this.appendMemoryAction(logBody, item.message, item.index, body);
-          } else if (item.message.role === 'terminal') {
-            // 終端機畫面維持在外層，不被摺疊。
-            reply.append(h('pre', { class: 'terminal' }, item.message.text));
-          }
-        }
-      }
-      flushToolBatch(lastToolIdx);
-
-      const isTurnActive = working && items[items.length - 1].index === lastIndex;
-      const recordedMs = turnDurationMs(currentUserTs, items);
-      const explicitStart = turnStartTime(currentUserTs, items);
-      let activeStart = explicitStart;
-      if (isTurnActive) {
-        if (activeStart !== undefined) {
-          this.activeTurnStart.set(groupKey, activeStart);
-        } else {
-          activeStart = this.activeTurnStart.get(groupKey);
-        }
-      } else {
-        this.activeTurnStart.delete(groupKey);
-      }
-      // 只有起始時間屬於最近 1 小時內的即時對話，才用 Date.now() 動態累計秒數；否則使用紀錄中的時間差。
-      const now = Date.now();
-      const isLiveStart = activeStart !== undefined && activeStart <= now && now - activeStart < 3_600_000;
-      const activeMs = isLiveStart
-        ? Math.max(recordedMs ?? 1000, now - activeStart!)
-        : recordedMs;
-      const durationText = (isTurnActive ? activeMs : recordedMs) !== undefined
-        ? formatDurationMs((isTurnActive ? activeMs : recordedMs)!)
-        : undefined;
-      const headerLabel = isTurnActive
-        ? durationText
-          ? t('Thinking… {0}', durationText)
-          : t('Thinking…')
-        : durationText
-          ? toolSteps === 1 ? t('Processed in {0} · {1} step', durationText, toolSteps) : t('Processed in {0} · {1} steps', durationText, toolSteps)
-          : toolSteps === 1 ? t('Thought · {0} step', toolSteps) : t('Thought · {0} steps', toolSteps);
-
-      const count = h(
-        'span',
-        { class: 'tool-count' },
-        ...(isTurnActive ? [h('span', { class: 'spinner' }), headerLabel] : [headerLabel]),
-      );
-      const outerDetails = h(
-        'details',
-        {
-          class: `tool-group turn-log${isTurnActive ? ' active' : ''}`,
-          open,
-          'data-tool-key': groupKey,
-          ...(isTurnActive ? { 'data-turn-start': String(isLiveStart ? activeStart! : now - (recordedMs ?? 0)) } : {}),
-        },
-        h('summary', {}, count),
-        logBody,
-      );
-      reply.prepend(outerDetails);
-
-      for (let i = lastToolIdx + 1; i < items.length; i++) {
-        const item = items[i];
-        if (item.message.role === 'assistant') {
-          const body = h('div', { class: 'markdown' });
-          body.innerHTML = renderMarkdown(item.message.text);
-          reply.append(body);
-          this.appendMemoryAction(reply, item.message, item.index, body);
-        } else if (item.message.role === 'terminal') {
-          reply.append(h('pre', { class: 'terminal' }, item.message.text));
-        }
-      }
     };
 
-    messages.forEach((message, index) => {
+    transcript.messages.forEach((message, index) => {
       // 略過後備終端機文字，保留可讀訊息的原始索引。
-      if (message.role === 'terminal' && this.transcript?.source === 'terminal') return;
+      if (message.role === 'terminal' && transcript.source === 'terminal') return;
       if (message.role === 'user') {
         flushTurn();
         userText = message.text;
         userTimestamp = message.endTimestamp ?? message.timestamp;
-        const turn = this.renderUser(message.text);
-        this.appendMemoryAction(turn, message, index, turn.querySelector('.bubble')!);
-        out.push(turn);
+        currentExchange = {
+          kind: 'exchange',
+          key: uniqueKey(`ex:${messageKey(message, index)}`),
+          user: { message, index },
+          children: [],
+        };
+        blocks.push(currentExchange);
         return;
       }
       if (message.role === 'notice') {
         flushTurn();
-        out.push(h('div', { class: 'notice' }, message.text));
+        pushChild({
+          kind: 'notice',
+          key: uniqueKey(`notice:${messageKey(message, index)}`),
+          message,
+          index,
+        });
         return;
       }
       if (!turnItems.length) {
@@ -551,7 +659,475 @@ export class ChatView {
       turnItems.push({ message, index });
     });
     flushTurn();
-    return out;
+
+    for (const item of this.pending[paneId] ?? []) {
+      blocks.push({
+        kind: 'pending',
+        key: uniqueKey(`pending:${item.at}:${item.text.slice(0, 32)}`),
+        item,
+      });
+    }
+
+    const lastIndex = transcript.messages.length - 1;
+    const hasActiveToolTurn = agent?.status === 'working' && blocks.some((block) => {
+      const checkTurn = (turn: DesiredChildBlock) =>
+        turn.kind === 'assistantTurn'
+        && turn.items.some((item) => item.message.role === 'tool')
+        && turn.items[turn.items.length - 1].index === lastIndex;
+      if (block.kind === 'exchange') return block.children.some(checkTurn);
+      if (block.kind === 'assistantTurn') return checkTurn(block);
+      return false;
+    });
+    if (agent?.status === 'working' && blocks.length > 0 && !hasActiveToolTurn) {
+      blocks.push({ kind: 'thinking', key: 'thinking' });
+    }
+    return blocks;
+  }
+
+  private reconcileExchange(
+    block: Extract<DesiredTopBlock, { kind: 'exchange' }>,
+    ctx: {
+      agent: AgentView | undefined;
+      agentName: string;
+      working: boolean;
+      finished: boolean;
+      lastUser: number;
+      lastIndex: number;
+      nextKey: (identity: string) => string;
+    },
+  ): RenderedExchange {
+    const prev = this.topNodes.get(block.key);
+    const userSig = JSON.stringify([block.user.message.text, block.user.index]);
+    let exchange: RenderedExchange;
+    if (prev && prev.kind === 'exchange') {
+      exchange = prev;
+      exchange.userMsgRef.message = block.user.message;
+      exchange.userMsgRef.index = block.user.index;
+      if (exchange.userSig !== userSig) {
+        const nextUserEl = this.renderUser(block.user.message.text);
+        this.appendMemoryActionRef(nextUserEl, exchange.userMsgRef, nextUserEl.querySelector('.bubble')!);
+        exchange.userEl.replaceWith(nextUserEl);
+        exchange.userEl = nextUserEl;
+        exchange.userSig = userSig;
+      }
+    } else {
+      const userMsgRef = { message: block.user.message, index: block.user.index };
+      const userEl = this.renderUser(block.user.message.text);
+      this.appendMemoryActionRef(userEl, userMsgRef, userEl.querySelector('.bubble')!);
+      const el = this.wrapExchangeElement(userEl);
+      exchange = { kind: 'exchange', el, userEl, userSig, userMsgRef, children: new Map() };
+    }
+
+    const childKeys = new Set<string>();
+    const orderedChildren: HTMLElement[] = [];
+    for (const child of block.children) {
+      childKeys.add(child.key);
+      const prevChild = exchange.children.get(child.key);
+      const rendered = this.reconcileChildBlock(child, prevChild, ctx);
+      if (prevChild && prevChild.el !== rendered.el) prevChild.el.replaceWith(rendered.el);
+      exchange.children.set(child.key, rendered);
+      orderedChildren.push(rendered.el);
+    }
+    for (const [key, rendered] of exchange.children) {
+      if (!childKeys.has(key)) {
+        rendered.el.remove();
+        exchange.children.delete(key);
+      }
+    }
+    this.syncChildOrder(exchange.el, orderedChildren, exchange.userEl);
+    return exchange;
+  }
+
+  private reconcileChildBlock(
+    block: DesiredChildBlock,
+    prev: RenderedChildNode | undefined,
+    ctx: {
+      agent: AgentView | undefined;
+      agentName: string;
+      working: boolean;
+      finished: boolean;
+      lastUser: number;
+      lastIndex: number;
+      nextKey: (identity: string) => string;
+    },
+  ): RenderedChildNode {
+    const { h } = this.host;
+    if (block.kind === 'notice') {
+      const sig = block.message.text;
+      if (prev && prev.kind === 'notice' && prev.sig === sig) return prev;
+      return { kind: 'notice', el: h('div', { class: 'notice' }, block.message.text), sig };
+    }
+
+    const items = block.items;
+    const hasTools = items.some((item) => item.message.role === 'tool');
+
+    if (!hasTools) {
+      const sig = JSON.stringify([
+        ctx.agentName,
+        items.map((item) => [messageKey(item.message, item.index), item.message.role, item.message.text, item.index]),
+      ]);
+      if (prev && prev.kind === 'assistantTurn' && !prev.hasTools) {
+        if (prev.sig === sig) return prev;
+        // 純文字／終端機回覆：保留外層 .turn.assistant，逐則依 message.id 原地更新或追加。
+        prev.el.setAttribute('aria-label', t("Reply from {0}", ctx.agentName));
+        this.reconcilePlainTurnMessages(prev, items);
+        prev.sig = sig;
+        return prev;
+      }
+      const content = h('div', { class: 'content' });
+      const el = h('div', { class: 'turn assistant', 'aria-label': t("Reply from {0}", ctx.agentName) }, content);
+      const node: RenderedAssistantTurn = { kind: 'assistantTurn', el, content, sig, hasTools: false, plainMsgs: new Map() };
+      this.reconcilePlainTurnMessages(node, items);
+      return node;
+    }
+
+    // 含工具呼叫的回合：先依順序分配外層與內層 details key，維持既有開合與焦點語意。
+    const firstTool = items.find((item) => item.message.role === 'tool')!;
+    const outerIdentity = JSON.stringify([this.paneId, this.transcript?.source, block.userText, firstTool.message.tool, firstTool.message.text]);
+    const outerGroupKey = ctx.nextKey(outerIdentity);
+    const outerPrevious = this.toolGroups.get(outerGroupKey);
+    const outerActive = block.turnStart > ctx.lastUser && !ctx.finished
+      && (outerPrevious ? outerPrevious.active : ctx.working || ctx.agent?.status === 'blocked');
+    const outerOpen = outerPrevious ? Boolean(outerPrevious.open && !(outerPrevious.active && !outerActive)) : false;
+    this.toolGroups.set(outerGroupKey, { open: outerOpen, active: outerActive });
+
+    let lastToolIdx = -1;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].message.role === 'tool') { lastToolIdx = i; break; }
+    }
+    const batches: { tools: TurnItem[]; isTurnLast: boolean; groupKey: string; open: boolean }[] = [];
+    let toolBatch: TurnItem[] = [];
+    const flushBatchMeta = (endIdx: number) => {
+      if (!toolBatch.length) return;
+      const first = toolBatch[0];
+      const identity = JSON.stringify([this.paneId, this.transcript?.source, 'cmd', block.userText, first.message.tool, first.message.text]);
+      const groupKey = ctx.nextKey(identity);
+      const previous = this.toolGroups.get(groupKey);
+      const active = first.index > ctx.lastUser && !ctx.finished
+        && (previous ? previous.active : ctx.working || ctx.agent?.status === 'blocked');
+      const open = previous ? Boolean(previous.open && !(previous.active && !active)) : false;
+      this.toolGroups.set(groupKey, { open, active });
+      batches.push({ tools: toolBatch, isTurnLast: items[endIdx].index === ctx.lastIndex, groupKey, open });
+      toolBatch = [];
+    };
+    for (let i = 0; i <= lastToolIdx; i++) {
+      if (items[i].message.role === 'tool') toolBatch.push(items[i]);
+      else flushBatchMeta(i - 1);
+    }
+    flushBatchMeta(lastToolIdx);
+
+    const isTurnActive = ctx.working && items[items.length - 1].index === ctx.lastIndex;
+    const sig = JSON.stringify([
+      ctx.agentName,
+      outerGroupKey,
+      outerOpen,
+      outerActive,
+      isTurnActive,
+      ctx.working,
+      block.userTs,
+      batches.map((b) => [b.groupKey, b.open, b.isTurnLast]),
+      items.map((item) => [messageKey(item.message, item.index), item.message.role, item.message.tool, item.message.text, item.message.timestamp, item.message.endTimestamp, item.index]),
+    ]);
+    if (prev && prev.kind === 'assistantTurn' && prev.hasTools && prev.sig === sig) {
+      return prev;
+    }
+
+    const toolSteps = items.slice(0, lastToolIdx + 1).filter((item) => item.message.role === 'tool').length;
+    const recordedMs = turnDurationMs(block.userTs, items);
+    const explicitStart = turnStartTime(block.userTs, items);
+    let activeStart = explicitStart;
+    if (isTurnActive) {
+      if (activeStart !== undefined) {
+        this.activeTurnStart.set(outerGroupKey, activeStart);
+      } else {
+        activeStart = this.activeTurnStart.get(outerGroupKey);
+      }
+    } else {
+      this.activeTurnStart.delete(outerGroupKey);
+    }
+    const now = Date.now();
+    const isLiveStart = activeStart !== undefined && activeStart <= now && now - activeStart < 3_600_000;
+    const activeMs = isLiveStart ? Math.max(recordedMs ?? 1000, now - activeStart!) : recordedMs;
+    const durationText = (isTurnActive ? activeMs : recordedMs) !== undefined
+      ? formatDurationMs((isTurnActive ? activeMs : recordedMs)!)
+      : undefined;
+    const headerLabel = isTurnActive
+      ? durationText ? t('Thinking… {0}', durationText) : t('Thinking…')
+      : durationText
+        ? toolSteps === 1 ? t('Processed in {0} · {1} step', durationText, toolSteps) : t('Processed in {0} · {1} steps', durationText, toolSteps)
+        : toolSteps === 1 ? t('Thought · {0} step', toolSteps) : t('Thought · {0} steps', toolSteps);
+
+    const logBodySig = JSON.stringify([
+      ctx.working,
+      batches.map((b) => [b.groupKey, b.open, b.isTurnLast]),
+      items.slice(0, lastToolIdx + 1)
+        .filter((item) => item.message.role !== 'terminal')
+        .map((item) => [messageKey(item.message, item.index), item.message.role, item.message.tool, item.message.text, item.index]),
+    ]);
+    const outerSummarySig = JSON.stringify([isTurnActive, headerLabel]);
+    const outerItems: TurnItem[] = [
+      ...items.slice(0, lastToolIdx + 1).filter((item) => item.message.role === 'terminal'),
+      ...items.slice(lastToolIdx + 1),
+    ];
+
+    const cmdGroups = prev?.kind === 'assistantTurn' && prev.cmdGroups
+      ? prev.cmdGroups
+      : new Map<string, RenderedCommandGroup>();
+    const usedCmdKeys = new Set<string>();
+    const renderLogBodyChildren = (): HTMLElement[] => {
+      const children: HTMLElement[] = [];
+      let batchCursor = 0;
+      const pushBatchDom = () => {
+        const batch = batches[batchCursor++];
+        if (!batch) return;
+        usedCmdKeys.add(batch.groupKey);
+        const active = ctx.working && batch.isTurnLast;
+        const label = commandGroupLabel(batch.tools.map((item) => item.message));
+        const listSig = JSON.stringify(batch.tools.map((item) => [item.message.tool, item.message.text]));
+        const summarySig = JSON.stringify([active, label, groupIconName(batch.tools.map((item) => item.message.tool))]);
+        const existingGroup = cmdGroups.get(batch.groupKey);
+        if (existingGroup && existingGroup.listSig === listSig) {
+          existingGroup.el.className = `tool-group tool-command-group${active ? ' active' : ''}`;
+          existingGroup.el.open = batch.open;
+          if (existingGroup.summarySig !== summarySig) {
+            const summaryIcon = this.host.icon(groupIconName(batch.tools.map((item) => item.message.tool)));
+            const count = h(
+              'span',
+              { class: 'tool-count' },
+              ...(active ? [h('span', { class: 'spinner' }), label] : [summaryIcon, label]),
+            );
+            existingGroup.summary.replaceChildren(count);
+            existingGroup.summarySig = summarySig;
+          }
+          children.push(existingGroup.el);
+          return;
+        }
+        const list = h('div', { class: 'tool-list' });
+        for (const item of batch.tools) {
+          const iconName = toolIconName(item.message.tool);
+          const tool = h(
+            'div',
+            { class: 'tool', title: item.message.text },
+            this.host.icon(iconName),
+            h('span', { class: 'tool-name' }, item.message.tool ?? 'tool'),
+            h('span', { class: 'tool-text' }, toolSummary(item.message.tool, item.message.text)),
+          );
+          if (item.message.diff?.hunks) {
+            const body = h('div', { class: 'tool-body' });
+            body.innerHTML = renderDiffBlock(item.message.diff.hunks);
+            tool.append(body);
+          }
+          if (item.message.toolInput) {
+            const body = h('div', { class: 'tool-body' });
+            body.innerHTML = isUnifiedDiff(item.message.toolInput)
+              ? renderDiffBlock(item.message.toolInput)
+              : renderCodeBlock(toolInputLang(item.message.tool), item.message.toolInput);
+            tool.append(body);
+          }
+          if (item.message.toolInputTruncated) {
+            tool.append(h('div', { class: 'tool-truncated' }, t("Truncated — open the terminal to see the full input")));
+          }
+          if (item.message.toolResult) {
+            const body = h('div', { class: 'tool-body' });
+            body.innerHTML = renderCodeBlock(toolInputLang(item.message.tool), item.message.toolResult);
+            tool.append(
+              h('div', { class: 'tool-result' },
+                h('div', { class: 'tool-result-label' }, t("Result")),
+                body,
+              ),
+            );
+          }
+          list.append(tool);
+        }
+        const summaryIcon = this.host.icon(groupIconName(batch.tools.map((item) => item.message.tool)));
+        const count = h(
+          'span',
+          { class: 'tool-count' },
+          ...(active ? [h('span', { class: 'spinner' }), label] : [summaryIcon, label]),
+        );
+        const summary = h('summary', {}, count);
+        const detailsEl = h(
+          'details',
+          { class: `tool-group tool-command-group${active ? ' active' : ''}`, open: batch.open, 'data-tool-key': batch.groupKey },
+          summary,
+          list,
+        );
+        cmdGroups.set(batch.groupKey, { el: detailsEl, summary, summarySig, listSig });
+        children.push(detailsEl);
+      };
+
+      let inBatch = false;
+      for (let i = 0; i <= lastToolIdx; i++) {
+        const item = items[i];
+        if (item.message.role === 'tool') {
+          inBatch = true;
+        } else {
+          if (inBatch) { pushBatchDom(); inBatch = false; }
+          if (item.message.role === 'assistant') {
+            const body = h('div', { class: 'markdown' });
+            body.innerHTML = renderMarkdown(item.message.text);
+            children.push(body);
+            const actions = this.createMemoryActionRef({ message: item.message, index: item.index }, body);
+            if (actions) children.push(actions);
+          }
+        }
+      }
+      if (inBatch) pushBatchDom();
+      for (const key of cmdGroups.keys()) {
+        if (!usedCmdKeys.has(key)) cmdGroups.delete(key);
+      }
+      return children;
+    };
+
+    // 既有工具回合原地更新：保留 .turn.assistant、外層 <details class="turn-log"> 與內層 .tool-command-group，
+    // 追加或串流工具後的助理回覆時不再替換既有工具節點。
+    if (prev && prev.kind === 'assistantTurn' && prev.hasTools && prev.outerDetails && prev.outerSummary && prev.logBody) {
+      prev.el.setAttribute('aria-label', t("Reply from {0}", ctx.agentName));
+      prev.outerDetails.className = `tool-group turn-log${isTurnActive ? ' active' : ''}`;
+      prev.outerDetails.open = outerOpen;
+      prev.outerDetails.dataset.toolKey = outerGroupKey;
+      if (isTurnActive) {
+        prev.outerDetails.dataset.turnStart = String(isLiveStart ? activeStart! : now - (recordedMs ?? 0));
+      } else {
+        delete prev.outerDetails.dataset.turnStart;
+      }
+      if (prev.outerSummarySig !== outerSummarySig) {
+        const count = h(
+          'span',
+          { class: 'tool-count' },
+          ...(isTurnActive ? [h('span', { class: 'spinner' }), headerLabel] : [headerLabel]),
+        );
+        prev.outerSummary.replaceChildren(count);
+        prev.outerSummarySig = outerSummarySig;
+      }
+      if (prev.logBodySig !== logBodySig) {
+        const nextChildren = renderLogBodyChildren();
+        const nextSet = new Set<Node>(nextChildren);
+        for (const child of Array.from(prev.logBody.childNodes)) {
+          if (!nextSet.has(child)) child.remove();
+        }
+        this.syncChildOrder(prev.logBody, nextChildren);
+        prev.logBodySig = logBodySig;
+      }
+      prev.cmdGroups = cmdGroups;
+      this.reconcilePlainTurnMessages(prev, outerItems, prev.outerDetails);
+      prev.sig = sig;
+      return prev;
+    }
+
+    const reply = h('div', { class: 'content' });
+    const el = h('div', { class: 'turn assistant', 'aria-label': t("Reply from {0}", ctx.agentName) }, reply);
+    const logBody = h('div', { class: 'turn-log-body' }, ...renderLogBodyChildren());
+    const count = h(
+      'span',
+      { class: 'tool-count' },
+      ...(isTurnActive ? [h('span', { class: 'spinner' }), headerLabel] : [headerLabel]),
+    );
+    const outerSummary = h('summary', {}, count);
+    const outerDetails = h(
+      'details',
+      {
+        class: `tool-group turn-log${isTurnActive ? ' active' : ''}`,
+        open: outerOpen,
+        'data-tool-key': outerGroupKey,
+        ...(isTurnActive ? { 'data-turn-start': String(isLiveStart ? activeStart! : now - (recordedMs ?? 0)) } : {}),
+      },
+      outerSummary,
+      logBody,
+    );
+    reply.append(outerDetails);
+
+    const node: RenderedAssistantTurn = {
+      kind: 'assistantTurn',
+      el,
+      content: reply,
+      sig,
+      hasTools: true,
+      plainMsgs: new Map(),
+      outerDetails,
+      outerSummary,
+      outerSummarySig,
+      logBody,
+      logBodySig,
+      cmdGroups,
+    };
+    this.reconcilePlainTurnMessages(node, outerItems, outerDetails);
+    return node;
+  }
+
+  private reconcilePlainTurnMessages(node: RenderedAssistantTurn, items: TurnItem[], startAfter?: Node | null): void {
+    const { h } = this.host;
+    const desiredKeys = new Set<string>();
+    const ordered: HTMLElement[] = [];
+    const seenKeys = new Map<string, number>();
+
+    for (const item of items) {
+      if (item.message.role !== 'assistant' && item.message.role !== 'terminal') continue;
+      const baseKey = messageKey(item.message, item.index);
+      const occ = seenKeys.get(baseKey) ?? 0;
+      seenKeys.set(baseKey, occ + 1);
+      const key = occ === 0 ? baseKey : `${baseKey}#${occ}`;
+      desiredKeys.add(key);
+
+      const existing = node.plainMsgs.get(key);
+      if (existing && existing.kind === item.message.role) {
+        existing.messageRef.message = item.message;
+        existing.messageRef.index = item.index;
+        if (existing.text !== item.message.text) {
+          existing.text = item.message.text;
+          if (item.message.role === 'assistant') existing.body.innerHTML = renderMarkdown(item.message.text);
+          else existing.body.textContent = item.message.text;
+        }
+        ordered.push(existing.body);
+        if (existing.actions) ordered.push(existing.actions);
+      } else {
+        if (existing) {
+          existing.body.remove();
+          existing.actions?.remove();
+        }
+        const messageRef = { message: item.message, index: item.index };
+        if (item.message.role === 'assistant') {
+          const body = h('div', { class: 'markdown', 'data-message-id': key });
+          body.innerHTML = renderMarkdown(item.message.text);
+          const actions = this.createMemoryActionRef(messageRef, body);
+          node.plainMsgs.set(key, { kind: 'assistant', body, actions, messageRef, text: item.message.text });
+          ordered.push(body);
+          if (actions) ordered.push(actions);
+        } else {
+          const body = h('pre', { class: 'terminal', 'data-message-id': key }, item.message.text);
+          node.plainMsgs.set(key, { kind: 'terminal', body, messageRef, text: item.message.text });
+          ordered.push(body);
+        }
+      }
+    }
+
+    for (const [key, rendered] of node.plainMsgs) {
+      if (!desiredKeys.has(key)) {
+        rendered.body.remove();
+        rendered.actions?.remove();
+        node.plainMsgs.delete(key);
+      }
+    }
+    this.syncChildOrder(node.content, ordered, startAfter);
+  }
+
+  private createMemoryActionRef(ref: { message: ChatMessage; index: number }, body: Element): HTMLElement | undefined {
+    if (!this.host.saveMemory || !this.paneId || !ref.message.text.trim()) return undefined;
+    const paneId = this.paneId;
+    const { h } = this.host;
+    return h('div', { class: 'message-actions' }, h('button', {
+      class: 'link save-message-memory', title: t("Save this message or the selected text"),
+      onclick: () => {
+        const selection = window.getSelection();
+        const selectedText = selection?.rangeCount && body.contains(selection.getRangeAt(0).commonAncestorContainer) ? selection.toString() : undefined;
+        this.host.saveMemory?.(paneId, ref.message, ref.index, selectedText);
+      },
+    }, t("Save as memory")));
+  }
+
+  private appendMemoryActionRef(parent: HTMLElement, ref: { message: ChatMessage; index: number }, body: Element): void {
+    const el = this.createMemoryActionRef(ref, body);
+    if (el) parent.append(el);
   }
 
   private syncThinkingTimer(): void {
@@ -856,15 +1432,73 @@ export class ChatView {
     const parts = this.composerParts;
     parts.form.onsubmit = (event) => { event.preventDefault(); submit('queue'); };
     parts.form.setAttribute('aria-busy', String(Boolean(edit?.saving)));
-    parts.mode.hidden = !edit;
-    parts.mode.replaceChildren(...(edit ? this.renderQueueEditMode(paneId, edit, available, transcript?.queue?.findIndex((item) => item.id === edit.id) ?? -1) : []));
-    parts.dialog.replaceChildren(...this.renderDialog(paneId, transcript, agent));
-    parts.queue.replaceChildren(...this.renderQueue(paneId, transcript));
-    parts.chips.hidden = !chips.length;
-    parts.chips.replaceChildren(...chips);
-    parts.toolbar.replaceChildren(...toolbar);
+
+    const queueIndex = edit ? (transcript?.queue?.findIndex((item) => item.id === edit.id) ?? -1) : -1;
+    const modeKey = JSON.stringify([paneId, readOnly, edit && [edit.id, edit.saving, edit.error], available, queueIndex]);
+    if (modeKey !== this.slotKeys.mode) {
+      this.slotKeys.mode = modeKey;
+      parts.mode.hidden = !edit;
+      parts.mode.replaceChildren(...(edit ? this.renderQueueEditMode(paneId, edit, available, queueIndex) : []));
+    }
+
+    const dialogKey = JSON.stringify([
+      paneId,
+      readOnly,
+      agent?.status === 'blocked',
+      this.screenOpen.has(paneId),
+      transcript?.dialog,
+      transcript?.dialogTitle,
+      transcript?.dialogQuestion,
+      transcript?.screen,
+    ]);
+    if (dialogKey !== this.slotKeys.dialog) {
+      this.slotKeys.dialog = dialogKey;
+      if (readOnly) {
+        parts.dialog.replaceChildren(h('div', { class: 'task-readonly-notice', role: 'status' }, readOnly));
+      } else {
+        parts.dialog.replaceChildren(...this.renderDialog(paneId, transcript, agent));
+      }
+    }
+
+    const queueKey = JSON.stringify([paneId, readOnly, transcript?.queue, edit && [edit.id, edit.saving]]);
+    if (queueKey !== this.slotKeys.queue) {
+      this.slotKeys.queue = queueKey;
+      parts.queue.replaceChildren(...this.renderQueue(paneId, transcript));
+    }
+
+    const attachmentList = edit?.attachments ?? draft.attachments ?? [];
+    const chipsKey = JSON.stringify([paneId, readOnly, Boolean(edit), attachmentList]);
+    if (chipsKey !== this.slotKeys.chips) {
+      this.slotKeys.chips = chipsKey;
+      parts.chips.hidden = !chips.length;
+      parts.chips.replaceChildren(...chips);
+    }
+
+    const toolbarKey = JSON.stringify([
+      paneId,
+      readOnly,
+      agent?.status,
+      preset?.id,
+      preset?.models,
+      preset?.efforts,
+      preset?.canSwitchModel,
+      preset?.canSwitchEffort,
+      currentModel,
+      currentEffort,
+      draft.model,
+      draft.effort,
+      transcript?.usage,
+      this.openPicker,
+      this.actionMenuOpen,
+      edit && [edit.id, edit.saving],
+      available,
+    ]);
+    if (toolbarKey !== this.slotKeys.toolbar) {
+      this.slotKeys.toolbar = toolbarKey;
+      parts.toolbar.replaceChildren(...toolbar);
+    }
+
     if (readOnly) {
-      parts.dialog.replaceChildren(h('div', { class: 'task-readonly-notice', role: 'status' }, readOnly));
       for (const button of this.composer.querySelectorAll<HTMLButtonElement>('button')) button.disabled = true;
     }
     autosize();
@@ -927,6 +1561,10 @@ export class ChatView {
     );
     const wrap = h('span', { class: 'chip-picker-wrap' }, button);
     const close = () => {
+      // 選單因重新繪製被取代時，舊 wrap 的 focusout 會在 focus 移到新選單後才延遲執行；
+      // 若舊 wrap 已不在文件內，直接忽略，避免把新選單的 openPicker 清掉，
+      // 導致下一次繪製時選單被移除（點開約 3 秒後自動收回）。
+      if (!wrap.isConnected) return;
       this.openPicker = null;
       wrap.querySelector('.picker-menu')?.remove();
       button.classList.remove('open');
@@ -999,8 +1637,7 @@ export class ChatView {
   }
 
   /**
-   * 用量圓圈。三種模式依序：方案額度（Claude 5 小時、Codex 一週）、
-   * DeepSeek 餘額、上下文用量。
+   * 用量圓圈。兩種模式依序：方案額度（Claude 5 小時、Codex 一週）、上下文用量。
    */
   private renderUsage(transcript: Transcript): HTMLElement {
     const usage = transcript.usage!;
@@ -1008,15 +1645,6 @@ export class ChatView {
     const context = usage.contextTokens ?? 0;
     const contextPercent = usage.contextWindow ? Math.min(100, (context / usage.contextWindow) * 100) : null;
     const plan = usage.rateLimitPercent !== undefined;
-    const credit = plan ? undefined : transcript.deepseek;
-    const creditText = credit ? formatMoney('USD', credit.totalUsd) : '';
-    const balanceLines = credit
-      ? credit.balances.map((item) =>
-          item.currency === 'USD'
-            ? t("{0} balance: {1}", item.currency, formatMoney('USD', item.total))
-            : t("{0} balance: {1} (≈ {2})", item.currency, formatMoney(item.currency, item.total), formatMoney('USD', item.usd)),
-        )
-      : [];
     const planPercent = plan ? Math.max(0, 100 - usage.rateLimitPercent!) : null;
     const windowLabel = usage.rateLimitWindowMinutes ? formatWindow(usage.rateLimitWindowMinutes) : t("Plan");
     const lines = [
@@ -1026,22 +1654,17 @@ export class ChatView {
       usage.secondaryPercent !== undefined
         ? t("{0} usage: {1}% remaining{2}", usage.secondaryWindowMinutes ? formatWindow(usage.secondaryWindowMinutes) : t("Other"), formatNumber(Math.max(0, 100 - usage.secondaryPercent)), resetText(usage.secondaryResetsAt))
         : '',
-      credit ? t("DeepSeek credit: {0} ({1}% remaining)", creditText, formatNumber(credit.percentLeft)) : '',
-      credit ? t("Estimated spend from local logs: {0}", formatMoney('USD', credit.estimatedSpend)) : '',
-      ...balanceLines,
       usage.contextWindow ? t("Context: {0} / {1} ({2}%)", formatTokens(context), formatTokens(usage.contextWindow), formatNumber(contextPercent!)) : t("Context: {0}", formatTokens(context)),
       usage.totalTokens !== undefined ? t("Conversation total: {0} (including cached reads)", formatTokens(usage.totalTokens)) : '',
-      plan || credit ? '' : t("Plan usage is unavailable. For Claude, run “herdr: Enable Claude usage display”."),
+      plan ? '' : t("Plan usage is unavailable. For Claude, run “herdr: Enable Claude usage display”."),
     ].filter(Boolean);
-    const shownPercent = plan ? planPercent : credit ? credit.percentLeft : contextPercent;
+    const shownPercent = plan ? planPercent : contextPercent;
     const level = plan
       ? planPercent! <= 15 ? 'high' : planPercent! <= 40 ? 'mid' : ''
-      : credit
-        ? credit.percentLeft <= 15 ? 'high' : credit.percentLeft <= 40 ? 'mid' : ''
-        : contextPercent === null ? '' : contextPercent >= 85 ? 'high' : contextPercent >= 60 ? 'mid' : '';
+      : contextPercent === null ? '' : contextPercent >= 85 ? 'high' : contextPercent >= 60 ? 'mid' : '';
     const text = plan
       ? t("{0} {1}% left", shortWindow(usage.rateLimitWindowMinutes), formatNumber(planPercent!))
-      : credit ? creditText : contextPercent !== null ? `${formatNumber(contextPercent)}%` : formatTokens(context);
+      : contextPercent !== null ? `${formatNumber(contextPercent)}%` : formatTokens(context);
     return h(
       'span',
       { class: `usage ${level}`, title: lines.join('\n'), 'aria-label': lines.join('; '), tabindex: 0 },
@@ -1414,7 +2037,6 @@ export class ChatView {
     const getEffort = () => draft.effort ?? transcript?.effort ?? preset?.defaultEffort ?? 'medium';
     const isClaude = (agent?.kind ?? preset?.id) === 'claude';
     const isCodex = (agent?.kind ?? preset?.id) === 'codex';
-    const isDsh = agent?.kind === 'dsh' || agent?.kind === 'dsh-tui' || preset?.id === 'deepseek';
 
     interface ActionItem {
       id: string;
@@ -1543,7 +2165,7 @@ export class ChatView {
           label: t('Clear conversation'),
           run: () => sendSlash('/clear'),
         },
-        ...(isClaude || isDsh
+        ...(isClaude
           ? [
               {
                 id: 'rewind',
@@ -1676,13 +2298,6 @@ export class ChatView {
             run: () => sendSlash('/permissions'),
           },
         );
-      } else if (isDsh) {
-        actions.push({
-          id: 'permissions',
-          section: t('Customize'),
-          label: t('Permissions'),
-          run: () => insertText('/permission '),
-        });
       }
 
       actions.push(
@@ -1989,10 +2604,6 @@ function formatWindow(minutes: number): string {
 }
 
 /** 金額顯示：USD 用 US$、CNY 用 ¥，其他幣別保留代號。 */
-function formatMoney(currency: string, value: number): string {
-  const symbol = currency === 'USD' ? 'US$' : currency === 'CNY' ? '¥' : `${currency} `;
-  return `${symbol}${value.toFixed(2)}`;
-}
 
 function ring(element: HTMLElement, percent: number): HTMLElement {
   // CSP 不允許 style 屬性，所以用 CSSOM 設定變數。
@@ -2050,6 +2661,13 @@ function toolSummary(tool: string | undefined, text: string): string {
     if (questions.length) return questions.join(getIntlLocale() === 'zh-TW' ? '；' : '; ');
   }
   return text;
+}
+
+/** 依工具名稱猜完整輸入的高亮語言（shell 類用 bash，其餘交給 auto-detect）。 */
+function toolInputLang(tool: string | undefined): string | undefined {
+  if (!tool) return undefined;
+  if (/(bash|shell|terminal|cmd|command|exec|run)/i.test(tool)) return 'bash';
+  return undefined;
 }
 
 type ToolCategory = 'command' | 'search' | 'read' | 'edit' | 'other';

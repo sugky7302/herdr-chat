@@ -107,6 +107,8 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
     view.webview.onDidReceiveMessage((message: FromWebview) => void this.handle(message));
     view.onDidDispose(() => {
       if (this.view === view) { this.view = undefined; this.webviewReady = false; }
+      // webview 被銷毀/隱藏時釋放終端機訂閱，避免主機端串流外洩。
+      this.controller.releaseTerminal();
     });
   }
 
@@ -247,6 +249,21 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
         case 'showScreen':
           await c.showScreen(message.paneId, message.show);
           break;
+        case 'terminalSubscribe':
+          await c.subscribeTerminal(message.paneId, message.observe ?? true);
+          break;
+        case 'terminalUnsubscribe':
+          c.unsubscribeTerminal(message.paneId);
+          break;
+        case 'terminalAck':
+          c.terminalAck(message.paneId, message.seq);
+          break;
+        case 'terminalInput':
+          await c.terminalInput(message.paneId, message.data);
+          break;
+        case 'openNativeTerminal':
+          await c.openNativeTerminal(message.paneId);
+          break;
         case 'interrupt':
           await c.interrupt(message.paneId);
           break;
@@ -289,6 +306,9 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
           break;
         case 'exportConversation':
           await c.exportConversation(message.paneId);
+          break;
+        case 'openFile':
+          await c.openFile(message.paneId, message.path, message.line);
           break;
       }
     } catch (error) {

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { t } from '../l10n.ts';
-import { HerdrClient, HerdrError, resolveExecutable } from './client.ts';
+import { FramedConnection, type AttachRequest, type AttachStream } from './attach.ts';
+import { HerdrClient, HerdrError, homePath, resolveExecutable, type HerdrNotice } from './client.ts';
 import { HerdrDesktop, desktopMatches, readDesktopDocument, type DesktopSpace, type DesktopTerminal } from './desktop.ts';
 import { readAgentSession, sessionRegistryPath } from './sessions.ts';
 import type { AgentSession, AgentStatus, PaneInfo, Snapshot, TabInfo } from './types.ts';
@@ -22,6 +23,8 @@ interface CoreTerminal {
   labels: Record<string, string>;
   created_ms?: number;
   pid?: number | null;
+  cols?: number;
+  rows?: number;
   foreground?: { pid: number; name: string; argv?: string[]; cwd: string } | null;
   status?: { app?: string; state: string; title?: string } | null;
   title?: string;
@@ -46,6 +49,8 @@ interface LaunchOptions {
   args?: string[];
   line?: string;
   agent?: string;
+  /** Pi 以 --session-id 啟動時記錄的 session ID，用來找回對話紀錄。 */
+  session?: string;
 }
 
 interface DesktopTabTarget {
@@ -56,8 +61,9 @@ interface DesktopTabTarget {
 const shellNames = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'nu', 'pwsh', 'powershell', 'cmd']);
 const agentAliases = new Map([
   ['claude-code', 'claude'], ['codex-cli', 'codex'], ['antigravity', 'agy'],
-  ['antigravity-cli', 'agy'], ['dsh', 'dsh-tui'],
+  ['antigravity-cli', 'agy'], ['pi-coding-agent', 'pi'],
 ]);
+const SESSION_LABEL = 'herdr-chat.session';
 const reportedStates = new Set(['idle', 'working', 'blocked', 'done', 'error']);
 
 function key(core: string, kind: 'terminal' | 'tab' | 'worktree', value: string): string {
@@ -95,7 +101,14 @@ function agentFor(terminal: CoreTerminal): string | undefined {
   const name = process || terminal.argv[0];
   if (!name || isShellProgram(name)) return undefined;
   const command = path.basename(name).toLowerCase();
-  return agentAliases.get(command) ?? (['claude', 'codex', 'agy', 'dsh-tui', 'gemini', 'pi', 'opencode'].includes(command) ? command : undefined);
+  return agentAliases.get(command) ?? (['claude', 'codex', 'agy', 'gemini', 'pi', 'opencode'].includes(command) ? command : undefined);
+}
+
+/** 擴充功能以 --session-id 啟動 Pi 時，session ID 記在終端機標籤。 */
+function labeledSession(terminal: CoreTerminal, agent: string | undefined): AgentSession | undefined {
+  const value = terminal.labels[SESSION_LABEL];
+  if (agent !== 'pi' || !value || !/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(value)) return undefined;
+  return { agent: 'pi', kind: 'id', source: 'label', value };
 }
 
 function runtimeStatus(value: string | undefined): AgentStatus {
@@ -119,7 +132,8 @@ function findDesktopTerminal(terminals: DesktopTerminal[], address: string): Des
 export class HerdrRuntime {
   private core: HerdrClient;
   private app: HerdrDesktop;
-  private subscriptions = new Map<() => void, { dispose(): void }>();
+  private framed: FramedConnection | null = null;
+  private subscriptions = new Map<(notice?: HerdrNotice) => void, { dispose(): void }>();
   private roots: string[] = [];
   private coreReady = false;
   private coreVersion?: string;
@@ -131,6 +145,10 @@ export class HerdrRuntime {
   private grouping = new Map<string, { space: string; tab: string }>();
   private tabs = new Map<string, TabInfo>();
   private panesByTab = new Map<string, PaneInfo[]>();
+  /** 桌面 tab 名稱等待同步：key 為擴充功能的 tab ID，value 為要設定的名稱。 */
+  private pendingTabNames = new Map<string, string>();
+  /** 桌面 tab 的名稱同步次數。成功或失敗 3 次後不再同步，之後尊重使用者在桌面上的改名。 */
+  private tabNameAttempts = new Map<string, number>();
 
   constructor(private options: RuntimeOptions = {}) {
     this.core = new HerdrClient(options);
@@ -149,6 +167,8 @@ export class HerdrRuntime {
   configure(options: RuntimeOptions): void {
     this.core.dispose();
     for (const subscription of this.subscriptions.values()) subscription.dispose();
+    this.framed?.close();
+    this.framed = null;
     this.options = options;
     this.core = new HerdrClient(options);
     this.app = new HerdrDesktop(options.appExecutable);
@@ -160,10 +180,11 @@ export class HerdrRuntime {
     this.grouping.clear();
     this.tabs.clear();
     this.panesByTab.clear();
+    this.pendingTabNames.clear();
     for (const callback of this.subscriptions.keys()) this.subscriptions.set(callback, this.core.events(callback));
   }
 
-  events(callback: () => void): { dispose(): void } {
+  events(callback: (notice?: HerdrNotice) => void): { dispose(): void } {
     this.subscriptions.set(callback, this.core.events(callback));
     return { dispose: () => { this.subscriptions.get(callback)?.dispose(); this.subscriptions.delete(callback); } };
   }
@@ -171,6 +192,8 @@ export class HerdrRuntime {
   dispose(): void {
     for (const subscription of this.subscriptions.values()) subscription.dispose();
     this.subscriptions.clear();
+    this.framed?.close();
+    this.framed = null;
     this.core.dispose();
   }
 
@@ -195,6 +218,7 @@ export class HerdrRuntime {
       const verified = Boolean(visible && doc && desktopMatches(visible, doc));
       const spaces = verified ? visible! : doc ?? [];
       const result = await this.project(transport, core, list.terminals, roots, spaces, verified);
+      await this.syncTabNames(result);
       if (transport !== this.core) throw new HerdrError('connection', t('The Herdr Core connection changed.'));
       this.coreReady = true;
       this.desktopConnected = visible !== null;
@@ -216,6 +240,7 @@ export class HerdrRuntime {
     const grouping = new Map<string, { space: string; tab: string }>();
     const layoutTerminals = new Map<string, { space: DesktopSpace; tabId: string; display: DesktopTerminal }>();
     const panesByTab = new Map<string, PaneInfo[]>();
+    const pendingTabNames = new Map<string, string>();
 
     const workspaceFor = (cwd: string, label = path.basename(cwd), focused = false) => {
       const id = key(core, 'worktree', cwd);
@@ -276,6 +301,10 @@ export class HerdrRuntime {
       const paneId = key(core, 'terminal', terminal.address);
       const tab = tabs.get(tabId)!;
       if (verified && placement?.display.pane) desktopPanes.set(paneId, placement.display.pane);
+      // 擴充功能建立的 tab 被桌面接手後只有編號名稱，記下要同步的名稱。
+      const wantedName = terminal.labels['herdr-chat.tab-name'];
+      if (verified && placement && wantedName && tabLabel?.startsWith('herdr-chat-')
+        && /^\d+$/.test(tab.label) && !pendingTabNames.has(tabId)) pendingTabNames.set(tabId, wantedName);
       const pane: PaneInfo = {
         pane_id: paneId, terminal_id: terminal.address, core_id: core, instance_id: terminalInstance(terminal),
         workspace_id: tab.workspace_id, tab_id: tabId, focused: false, cwd: terminal.cwd, foreground_cwd: terminal.foreground?.cwd,
@@ -299,6 +328,7 @@ export class HerdrRuntime {
     this.grouping = grouping;
     this.tabs = tabs;
     this.panesByTab = panesByTab;
+    this.pendingTabNames = pendingTabNames;
     return snapshot;
   }
 
@@ -324,12 +354,34 @@ export class HerdrRuntime {
     }
     if (options.agent) labels['herdr-chat.agent'] = options.agent;
     if (options.label) labels['herdr-chat.tab-name'] = options.label;
+    if (options.session) labels[SESSION_LABEL] = options.session;
     const terminal = await transport.request<CoreTerminal>('terminal.run', {
       cwd, labels, wait: false, no_parent: true, keep: Boolean(space),
       ...(options.args ? { argv: options.args } : {}),
       ...(options.line ? { line: options.line } : {}),
     }, 45_000, core);
     return key(core, 'terminal', terminal.address);
+  }
+
+  /** 把擴充功能 tab 的名稱寫入桌面 tab，讓 herdr-app 與 VS Code 顯示相同名稱。 */
+  private async syncTabNames(snapshot: Snapshot): Promise<void> {
+    for (const [tabId, name] of this.pendingTabNames) {
+      const target = this.desktopTabs.get(tabId);
+      const attempts = this.tabNameAttempts.get(target?.id ?? '') ?? 0;
+      if (!target || attempts >= 3) continue;
+      this.tabNameAttempts.set(target.id, attempts + 1);
+      try {
+        await this.app.command('tab.rename', { id: target.id, name });
+        this.tabNameAttempts.set(target.id, 3);
+        const tab = snapshot.tabs.find((item) => item.tab_id === tabId);
+        if (tab) tab.label = name;
+        const cached = this.tabs.get(tabId);
+        if (cached) cached.label = name;
+      } catch {
+        // 桌面視窗暫時無法回應時維持編號名稱，不影響其他操作。
+      }
+    }
+    this.pendingTabNames.clear();
   }
 
   async createWorkspace(cwd: string, label: string): Promise<void> {
@@ -351,8 +403,9 @@ export class HerdrRuntime {
   async closeTab(id: string): Promise<void> {
     await this.snapshot();
     if (this.desktopTabs.has(id)) return this.tabCommand(id, 'tab.close', { confirmed: true }, false);
+    // 桌面視窗沒有這個 tab 時（未開啟、尚未接手或版面不一致），直接由 Core 結束終端機。
     const panes = this.panesByTab.get(id);
-    if (!panes?.length || this.grouping.has(id)) throw this.noDesktopTarget();
+    if (!panes?.length) throw this.noDesktopTarget();
     const targets = panes.map((pane) => terminalTarget(pane.pane_id));
     for (const target of targets) {
       await this.core.request('terminal.kill', { terminal: target.address }, 8000, target.core);
@@ -383,11 +436,25 @@ export class HerdrRuntime {
   async closePane(id: string): Promise<void> {
     await this.snapshot();
     const pane = this.desktopPanes.get(id);
-    if (pane) { await this.app.command('pane.close', { pane }); return; }
+    // 空間的最後一個終端機用 pane.close 關閉時，herdr-app 要關閉整個空間並要求 confirmed，
+    // 但 pane.close 沒有這個參數。改由 Core 結束終端機，herdr-app 會自行移除空間。
+    if (pane && !this.isLastInSpace(id)) { await this.app.command('pane.close', { pane }); return; }
+    // 桌面視窗沒有這個 pane 時（未開啟、尚未接手或版面不一致），直接由 Core 結束終端機。
+    // 桌面版面會在下次同步時移除已結束的終端機。
     const target = terminalTarget(id);
-    const terminal = await this.getTerminal(id);
-    if (terminal.labels['herdr.space']) throw this.noDesktopTarget();
     await this.core.request('terminal.kill', { terminal: target.address }, 8000, target.core);
+  }
+
+  /** 這個 pane 是否為 herdr-app 空間中唯一的終端機。關閉它會連帶關閉空間。 */
+  isLastInSpace(id: string): boolean {
+    const match = /^core:[^:]+:terminal:([^:]+)$/.exec(id);
+    if (!match) return false;
+    const address = decodeURIComponent(match[1]);
+    const space = this.spaces.find((candidate) => candidate.tabs.some((tab) => findDesktopTerminal(tab.terminals, address)));
+    if (!space) return false;
+    const count = (terminals: DesktopTerminal[]): number => terminals.reduce((total, terminal) =>
+      total + 1 + (Array.isArray(terminal?.sub_agents) ? count(terminal.sub_agents) : 0), 0);
+    return space.tabs.reduce((total, tab) => total + count(tab.terminals), 0) === 1;
   }
 
   async foregroundPid(id: string): Promise<number | undefined> { return (await this.getTerminal(id)).foreground?.pid; }
@@ -396,6 +463,39 @@ export class HerdrRuntime {
     const target = terminalTarget(id);
     const result = await this.core.request<{ text: string }>('terminal.read', { terminal: target.address, lines }, 8000, target.core);
     return result.text;
+  }
+
+  /** 目前終端機的格線尺寸（cols × rows），供附接時不變更遠端 PTY 版面。 */
+  async terminalSize(id: string): Promise<{ cols: number; rows: number }> {
+    const terminal = await this.getTerminal(id);
+    return { cols: terminal.cols ?? 80, rows: terminal.rows ?? 24 };
+  }
+
+  /** 對 pane 開啟 framed attach 串流。同一連線可容納多個 channel。 */
+  async attach(id: string, request: AttachRequest): Promise<AttachStream> {
+    const target = terminalTarget(id);
+    const connection = await this.framedConnection();
+    return connection.attach(target.address, request);
+  }
+
+  /** 產生原生 `hc attach <address>` 的啟動規格（執行檔、參數、環境）。 */
+  nativeAttachSpec(id: string): { executable: string; args: string[]; env: NodeJS.ProcessEnv } {
+    const target = terminalTarget(id);
+    const executable = resolveExecutable(this.options.executable, 'hc');
+    const env = { ...process.env };
+    if (this.options.socket) env.HC_SOCKET = homePath(this.options.socket);
+    if (this.options.session) env.HC_SESSION = this.options.session;
+    return { executable, args: ['attach', target.address], env };
+  }
+
+  private framedConnection(): Promise<FramedConnection> {
+    if (this.framed) return Promise.resolve(this.framed);
+    const connection = new FramedConnection(this.options);
+    connection.onDisconnect = () => {
+      if (this.framed === connection) this.framed = null;
+    };
+    this.framed = connection;
+    return Promise.resolve(connection);
   }
 
   async send(id: string, text: string, options: SendOptions = {}): Promise<{ agent?: { agent_status?: string } }> {
@@ -434,10 +534,11 @@ export class HerdrRuntime {
     return this.core.request<CoreTerminal>('terminal.get', { terminal: target.address }, 8000, target.core);
   }
 
-  private sessionFor(core: string, terminal: CoreTerminal, agent?: string): Promise<AgentSession | undefined> {
-    return readAgentSession(sessionRegistryPath(), {
+  /** 顯示與送出前核對共用同一個查詢：先查 hook 登記的 session，再查 Pi 的終端機標籤。 */
+  private async sessionFor(core: string, terminal: CoreTerminal, agent?: string): Promise<AgentSession | undefined> {
+    return await readAgentSession(sessionRegistryPath(), {
       coreId: core, address: terminal.address, createdMs: terminal.created_ms, foregroundPid: terminal.foreground?.pid, agent,
-    });
+    }) ?? labeledSession(terminal, agent);
   }
 
   private async verifyAgent(transport: HerdrClient, target: ReturnType<typeof terminalTarget>, expected: ExpectedAgent): Promise<void> {

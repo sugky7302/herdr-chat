@@ -9,7 +9,7 @@ type SkillDirectory = Omit<SkillRoot, 'exists'>;
 
 export interface SkillScanOptions {
   homeDir?: string;
-  env?: { CODEX_HOME?: string; CLAUDE_CONFIG_DIR?: string };
+  env?: { CODEX_HOME?: string; CLAUDE_CONFIG_DIR?: string; PI_CODING_AGENT_DIR?: string };
   /** Limit discovery to these native agent kinds, e.g. when completing commands. */
   agents?: readonly string[];
   /** Override standard directories for callers with explicit sources and filesystem tests. */
@@ -34,6 +34,8 @@ interface SkillMetadata {
 }
 
 const DEFAULT_LIMITS = { directories: 1000, skills: 500, fileBytes: 64 * 1024 };
+// Codex 用 $name，Pi 用 /skill:name，其他 agent 用 /name。
+const INVOCATION_PREFIX: Record<string, string> = { codex: '$', pi: '/skill:' };
 const SKILL_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 /**
@@ -46,12 +48,15 @@ export function skillDirectories(workspaceRoot?: string, options: SkillScanOptio
   const env = options.env ?? process.env;
   const codexHome = env.CODEX_HOME ? path.resolve(env.CODEX_HOME) : path.join(home, '.codex');
   const claudeHome = env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : path.join(home, '.claude');
+  const piHome = env.PI_CODING_AGENT_DIR ? path.resolve(env.PI_CODING_AGENT_DIR) : path.join(home, '.pi', 'agent');
   const roots: SkillDirectory[] = options.roots ? [...options.roots] : [
     ...(workspaceRoot ? [
       { path: path.join(workspaceRoot, '.claude', 'skills'), agent: 'claude', scope: 'project' as const },
       { path: path.join(workspaceRoot, '.agents', 'skills'), agent: 'codex', scope: 'project' as const },
       { path: path.join(workspaceRoot, '.agents', 'skills'), agent: 'agy', scope: 'project' as const },
       { path: path.join(workspaceRoot, '.agent', 'skills'), agent: 'agy', scope: 'project' as const },
+      { path: path.join(workspaceRoot, '.pi', 'skills'), agent: 'pi', scope: 'project' as const },
+      { path: path.join(workspaceRoot, '.agents', 'skills'), agent: 'pi', scope: 'project' as const },
     ] : []),
     { path: path.join(claudeHome, 'skills'), agent: 'claude', scope: 'user' },
     { path: path.join(home, '.agents', 'skills'), agent: 'codex', scope: 'user' },
@@ -61,6 +66,8 @@ export function skillDirectories(workspaceRoot?: string, options: SkillScanOptio
     { path: path.join(home, '.gemini', 'config', 'skills'), agent: 'agy', scope: 'user' },
     { path: path.join(home, '.gemini', 'antigravity-cli', 'skills'), agent: 'agy', scope: 'user' },
     { path: path.join(home, '.gemini', 'skills'), agent: 'agy', scope: 'user' },
+    { path: path.join(piHome, 'skills'), agent: 'pi', scope: 'user' },
+    { path: path.join(home, '.agents', 'skills'), agent: 'pi', scope: 'user' },
   ];
   const seen = new Set<string>();
   return roots.map((root) => ({ ...root, path: path.resolve(root.path) })).filter((root) => {
@@ -137,7 +144,7 @@ export async function scanSkills(workspaceRoot?: string, options: SkillScanOptio
           path: canonical,
           agent: root.agent,
           scope: root.scope,
-          invocation: invocable ? `${root.agent === 'codex' ? '$' : '/'}${metadata.invocationName}` : '',
+          invocation: invocable ? `${INVOCATION_PREFIX[root.agent] ?? '/'}${metadata.invocationName}` : '',
           // This describes manual invocation only; the runtime may still choose it automatically.
           ...(root.agent === 'claude' && !metadata.userInvocable ? { disabled: true } : {}),
         });

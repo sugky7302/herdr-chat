@@ -1,4 +1,4 @@
-/** 模型短名稱：claude-opus-5-5 → opus-5.5；gemini-4-argon-medium → gemini-4-argon；deepseek-official/deepseek-flash → deepseek-flash；去掉日期後綴。 */
+/** 模型短名稱：claude-opus-5-5 → opus-5.5；gemini-4-argon-medium → gemini-4-argon；deepseek/deepseek-v4-pro → deepseek-v4-pro；去掉日期後綴。 */
 export function shortModel(model: string): string {
   const slash = model.lastIndexOf('/');
   const base = slash >= 0 ? model.slice(slash + 1) : model;

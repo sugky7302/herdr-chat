@@ -257,8 +257,8 @@ test('unknown native state is not readiness and periodic checkpoints do not crea
   f.panes[1].agent_status = 'idle';
   f.panes[1].agent_session = undefined;
   await assert.rejects(f.service.delegateFromUser(f.task.id, 'worker', 'Unidentified worker'), { code: 'session_unavailable' });
-  f.panes[1].agent = 'dsh';
-  await assert.rejects(f.service.delegateFromUser(f.task.id, 'worker', 'DeepSeek worker'), (error: any) => {
+  f.panes[1].agent = 'gemini';
+  await assert.rejects(f.service.delegateFromUser(f.task.id, 'worker', 'Gemini worker'), (error: any) => {
     assert.equal(error.code, 'session_unsupported', 'herdr 不回報 session 的 agent 不應要求等待啟動');
     return true;
   });

@@ -7,6 +7,7 @@ import type { CompletionItem } from './shared';
 import { parseSkillMetadata, scanSkills, type SkillScanOptions } from './skills/discovery.ts';
 import claudeCatalog from './catalog/claude.json';
 import codexCatalog from './catalog/codex.json';
+import piCatalog from './catalog/pi.json';
 
 interface CommandEntry {
   name: string;
@@ -17,6 +18,7 @@ const HARVEST_KEY = 'herdr.harvestedCommands';
 const BUILT_IN: Record<string, CommandEntry[]> = {
   claude: claudeCatalog as CommandEntry[],
   codex: codexCatalog as CommandEntry[],
+  pi: piCatalog as CommandEntry[],
 };
 
 /**
@@ -91,12 +93,7 @@ export class Commands {
     if (cached && Date.now() - cached.at < 30000) return cached.entries;
     const home = this.skillOptions.homeDir ?? os.homedir();
     const env = this.skillOptions.env ?? process.env;
-    const roots = this.skillOptions.roots ?? (kind === 'dsh' || kind === 'dsh-tui' ? [
-      { path: path.join(root, '.github', 'skills'), agent: kind, scope: 'project' as const },
-      { path: path.join(root, '.agents', 'skills'), agent: kind, scope: 'project' as const },
-      { path: path.join(home, '.agents', 'skills'), agent: kind, scope: 'user' as const },
-    ] : undefined);
-    const inventory = await scanSkills(root, { ...this.skillOptions, roots, agents: [kind] });
+    const inventory = await scanSkills(root, { ...this.skillOptions, agents: [kind] });
     // A Codex skill is inserted as $name, even when selected from this / chooser.
     // setRangeText replaces the complete trigger/query, preserving its native invocation.
     let entries: CommandEntry[] = inventory.skills.filter((skill) => skill.invocation)
@@ -111,6 +108,13 @@ export class Commands {
       entries = [
         ...entries,
         ...(await markdownCommands(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'prompts'), 'prompts:')),
+      ];
+    } else if (kind === 'pi') {
+      // Pi 的 prompt template：<專案>/.pi/prompts 與 ~/.pi/agent/prompts，以 /檔名 呼叫。
+      entries = [
+        ...entries,
+        ...(await markdownCommands(path.join(root, '.pi', 'prompts'), '')),
+        ...(await markdownCommands(path.join(env.PI_CODING_AGENT_DIR || path.join(home, '.pi', 'agent'), 'prompts'), '')),
       ];
     }
     this.diskCache.set(key, { at: Date.now(), entries });

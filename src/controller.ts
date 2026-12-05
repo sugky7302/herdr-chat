@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { watch as watchFile, type FSWatcher } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -8,8 +10,11 @@ import { effortLabel, menuKind, nextKey, normalizeLabel, parseDialog, parseMenu,
 import { CollaborationService } from './collaboration/service';
 import type { AgentIdentity, CollaborationTask, LivePane } from './collaboration/types';
 import { Commands } from './commands';
-import { HerdrError } from './herdr/client';
+import { HerdrError, type HerdrNotice } from './herdr/client';
 import { HerdrRuntime } from './herdr/runtime';
+import { NativeTerminalManager } from './herdr/nativeTerminal';
+import type { AttachStream } from './herdr/attach';
+import { loginShellArgv } from './herdr/executable';
 import type { PaneInfo, Snapshot, WorktreeList } from './herdr/types';
 import { t } from './l10n.ts';
 import { ClaudeMemClient, memoryFingerprint } from './memory/claudeMem';
@@ -23,9 +28,8 @@ import {
   toPresetView,
   type AgentPreset,
 } from './presets';
-import type { AgentView, CompletionItem, FromWebview, ProjectState, QueuedView, TabView, ToWebview, Transcript, WorktreeView } from './shared';
+import type { AgentView, CompletionItem, FromWebview, ProjectState, QueuedView, TabView, ToWebview, Transcript, TranscriptPatchMeta, WorktreeView } from './shared';
 import { TranscriptSource } from './transcript/source';
-import { DeepseekUsageTracker } from './deepseekUsage';
 import { AGENT_CATALOG } from './settings/catalog';
 
 const run = promisify(execFile);
@@ -83,6 +87,29 @@ const PANE_MEMORY_KEY = 'herdr.paneMemory';
 /** 新增空白終端機 pane 的特殊選項代號。 */
 export const SHELL_PRESET = '__shell__';
 const SELECTED_WORKTREE_KEY = 'herdr.selectedWorktree';
+/** 慢速兜底心跳（毫秒）：取代 1.5 秒全量輪詢，僅供桌面版面與漏事件校正。 */
+const HEARTBEAT_MS = 15_000;
+const WATCH_DEBOUNCE_MS = 80;
+
+/** 從 herdr-core event notice 取出可能對應的終端機位址（無則回傳 undefined 走事件觸發退路）。 */
+function noticeTerminalAddress(notice: HerdrNotice | undefined): string | undefined {
+  if (!notice || notice.method !== 'event' || !notice.params || typeof notice.params !== 'object') return undefined;
+  const params = notice.params as Record<string, unknown>;
+  if (typeof params.terminal === 'string' && params.terminal) return params.terminal;
+  if (typeof params.address === 'string' && params.address) return params.address;
+  return undefined;
+}
+
+/** 從 herdr-core event notice 取出事件類型。 */
+function noticeEventType(notice: HerdrNotice | undefined): string | undefined {
+  if (!notice || notice.method !== 'event' || !notice.params || typeof notice.params !== 'object') return undefined;
+  const type = (notice.params as Record<string, unknown>).type;
+  return typeof type === 'string' ? type : undefined;
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
 
 export class Controller implements vscode.Disposable {
   readonly client: HerdrRuntime;
@@ -111,9 +138,24 @@ export class Controller implements vscode.Disposable {
   private collaborationError: string | undefined;
   private readonly memoryClient: ClaudeMemClient;
   private readonly transcriptSnapshots = new Map<string, TranscriptSnapshot>();
-  private readonly deepseek = new DeepseekUsageTracker();
+  /** 最後實際送達 webview 的 transcript 快照，作為後續 transcriptPatch 的唯一基準。 */
+  private readonly deliveredTranscripts = new Map<string, Transcript>();
+  private readonly transcriptInitialized = new Set<string>();
+  private readonly transcriptRevision = new Map<string, number>();
+  private transcriptWatcher: FSWatcher | null = null;
+  private watchedFile: string | null = null;
+  private watchTimer: NodeJS.Timeout | undefined;
+  private pushingTranscript: Promise<void> | null = null;
+  private pushTranscriptAgain = false;
+  private pushTranscriptForceFull = false;
   private readonly checkpointTimes = new Map<string, number>();
   private readonly checkpointing = new Set<string>();
+  private readonly nativeTerminals: NativeTerminalManager;
+  /** webview 目前想顯示的 pane 終端機（抽屜開啟時非 null）。 */
+  private terminalSubscribed: string | null = null;
+  /** 目前活著的 attach 串流（單一 xterm 抽屜全域複用）。 */
+  private terminalStream: { paneId: string; stream: AttachStream; seq: number; pendingBytes: Map<number, number>; identity: AgentIdentity } | null = null;
+  private terminalReattachTimer: NodeJS.Timeout | undefined;
 
   constructor(
     private readonly memento: vscode.Memento,
@@ -162,13 +204,22 @@ export class Controller implements vscode.Disposable {
     this.collaborationReady = this.collaboration.initialize().catch((error) => {
       this.collaborationError = describe(error);
     });
-    this.events = this.client.events(() => this.scheduleRefresh(150));
-    // 另行查看桌面視窗配置與對話檔案的更新。
-    this.pollTimer = setInterval(() => {
-      const pane = this.openPaneId ? this.pane(this.openPaneId) : undefined;
-      if (pane?.agent_status === 'working' || pane?.agent_status === 'blocked') void this.pushTranscript();
+    /**
+     * 事件驅動更新：
+     * - herdr-core 的 events.subscribe 只送出終端事實事件（created/status/turn/title/labels/doc/missed），
+     *   不包含 JSONL 對話檔寫入通知。因此事件用來觸發狀態更新與（若對應開啟中 pane）即時增量檢查，
+     *   並搭配 TranscriptTailer + fs.watch 監看開啟中的原生 JSONL 檔案以提供即時增量 patch。
+     * - 若 notice payload 沒有帶終端機位址，退路為事件觸發 scheduleRefresh() + tailer 差量讀取。
+     * - 保留 15 秒慢速心跳做桌面版面與漏事件的兜底校正，不再每 1.5 秒全量重讀。
+     */
+    this.events = this.client.events((notice) => this.onHerdrEvent(notice));
+    this.nativeTerminals = new NativeTerminalManager(this.client, () => {
+      // 原生終端機關閉/卸離後，重新核對 pane 身分再恢復 webview 寫入。
       this.scheduleRefresh(0);
-    }, 1500);
+    });
+    this.pollTimer = setInterval(() => {
+      this.scheduleRefresh(0);
+    }, HEARTBEAT_MS);
     this.disposables.push(
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         this.gitRoot = null;
@@ -187,7 +238,13 @@ export class Controller implements vscode.Disposable {
   dispose(): Promise<void> {
     if (this.disposal) return this.disposal;
     clearTimeout(this.refreshTimer);
+    clearTimeout(this.watchTimer);
+    clearTimeout(this.terminalReattachTimer);
     clearInterval(this.pollTimer);
+    this.stopTranscriptWatcher();
+    this.transcripts?.clear?.();
+    this.teardownTerminalStream();
+    this.nativeTerminals?.dispose();
     this.events.dispose();
     this.client.dispose();
     this.disposal = this.collaboration.dispose().catch(() => undefined);
@@ -237,8 +294,77 @@ export class Controller implements vscode.Disposable {
   }
 
   setOpenPane(paneId: string | null): void {
+    const changed = this.openPaneId !== paneId;
     this.openPaneId = paneId;
-    if (paneId) void this.pushTranscript();
+    if (!paneId) {
+      this.stopTranscriptWatcher();
+      return;
+    }
+    if (changed) {
+      this.stopTranscriptWatcher();
+      this.transcriptInitialized?.delete(paneId);
+      this.deliveredTranscripts?.delete(paneId);
+    }
+    void this.pushTranscript(true);
+  }
+
+  private onHerdrEvent(notice?: HerdrNotice): void {
+    const openPane = this.openPaneId ? this.pane(this.openPaneId) : undefined;
+    const address = noticeTerminalAddress(notice);
+    if (openPane && address && address === openPane.terminal_id && this.transcriptInitialized?.has(openPane.pane_id)) {
+      this.scheduleTranscriptDelta(WATCH_DEBOUNCE_MS);
+    }
+    // 終端機 restarted（keep 後新 shell）：若抽屜訂閱的是它，重開 attach 串流。
+    if (notice?.method === 'event' && noticeEventType(notice) === 'restarted' && address) {
+      const subscribedPane = this.terminalSubscribed ? this.pane(this.terminalSubscribed) : undefined;
+      if (subscribedPane && address === subscribedPane.terminal_id) {
+        this.teardownTerminalStream();
+        this.scheduleTerminalReattach(subscribedPane.pane_id);
+      }
+    }
+    this.scheduleRefresh(150);
+  }
+
+  private scheduleTranscriptDelta(delay: number): void {
+    clearTimeout(this.watchTimer);
+    this.watchTimer = setTimeout(() => {
+      if (this.openPaneId) void this.pushTranscript(false).catch(() => undefined);
+    }, delay);
+  }
+
+  private stopTranscriptWatcher(): void {
+    clearTimeout(this.watchTimer);
+    this.watchTimer = undefined;
+    if (this.transcriptWatcher) {
+      try { this.transcriptWatcher.close(); } catch { /* ignore */ }
+      this.transcriptWatcher = null;
+    }
+    this.watchedFile = null;
+  }
+
+  private syncTranscriptWatcher(paneId: string): void {
+    const file = this.transcripts?.activeFile?.(paneId);
+    if (!file || this.openPaneId !== paneId) {
+      this.stopTranscriptWatcher();
+      return;
+    }
+    if (file === this.watchedFile && this.transcriptWatcher) return;
+    this.stopTranscriptWatcher();
+    try {
+      const watcher = watchFile(file, { persistent: false }, (eventType) => {
+        if (this.openPaneId !== paneId) {
+          this.stopTranscriptWatcher();
+          return;
+        }
+        if (eventType === 'rename') this.stopTranscriptWatcher();
+        this.scheduleTranscriptDelta(WATCH_DEBOUNCE_MS);
+      });
+      watcher.on('error', () => this.stopTranscriptWatcher());
+      this.transcriptWatcher = watcher;
+      this.watchedFile = file;
+    } catch {
+      this.stopTranscriptWatcher();
+    }
   }
 
   scheduleRefresh(delay: number): void {
@@ -603,7 +729,7 @@ export class Controller implements vscode.Disposable {
             const agent = agentsByPane.get(pane.pane_id) ?? pane;
             const remembered = memory[pane.pane_id];
             const preset = presets.find((item) => item.id === remembered?.presetId) ?? presetForKind(presets, agent.agent ?? null);
-            const kind = pane.shell ? null : (agent.agent ?? preset?.kind ?? (remembered?.presetId === 'deepseek' ? 'dsh-tui' : null));
+            const kind = pane.shell ? null : (agent.agent ?? preset?.kind ?? null);
             const presetId = remembered?.presetId ?? preset?.id ?? null;
             return {
               paneId: pane.pane_id,
@@ -645,51 +771,203 @@ export class Controller implements vscode.Disposable {
     return pane ? { ...pane, ...agent } : agent;
   }
 
-  private async pushTranscript(): Promise<void> {
+  private async pushTranscript(forceFull = false): Promise<void> {
+    if (this.pushingTranscript) {
+      this.pushTranscriptAgain = true;
+      if (forceFull) this.pushTranscriptForceFull = true;
+      return this.pushingTranscript.then(() => this.pushingTranscript ?? undefined);
+    }
+    this.pushingTranscript = this.doPushTranscript(forceFull).finally(() => {
+      this.pushingTranscript = null;
+      if (this.pushTranscriptAgain) {
+        const nextFull = this.pushTranscriptForceFull;
+        this.pushTranscriptAgain = false;
+        this.pushTranscriptForceFull = false;
+        void this.pushTranscript(nextFull);
+      }
+    });
+    return this.pushingTranscript;
+  }
+
+  private async readScreenMeta(pane: PaneInfo): Promise<Pick<Transcript, 'dialog' | 'dialogTitle' | 'dialogQuestion' | 'screen'>> {
+    const paneId = pane.pane_id;
+    // herdr 不一定把確認畫面回報為 blocked（例如信任資料夾畫面是 unknown 或 idle），
+    // 所以只要 pane 有 agent 就讀取畫面，偵測到選項時顯示按鈕。
+    if (!pane.agent && !this.screenPanes.has(paneId)) return {};
+    const screen = await this.readScreen(paneId).catch(() => undefined);
+    const prompt = screen && pane.agent ? parsePrompt(screen) : { options: [] };
+    const dialog = prompt.options;
+    const result: Pick<Transcript, 'dialog' | 'dialogTitle' | 'dialogQuestion' | 'screen'> = {};
+    if (dialog.length) {
+      result.dialog = dialog;
+      result.dialogTitle = prompt.title;
+      result.dialogQuestion = prompt.question;
+    }
+    if (this.screenPanes.has(paneId) || dialog.length || pane.agent_status === 'blocked') {
+      result.screen = screen;
+    }
+    return result;
+  }
+
+  private buildQueueView(pane: PaneInfo): QueuedView[] {
+    const target = queueTarget(pane);
+    return (this.queues.get(pane.pane_id) ?? []).map((item) => ({
+      id: item.id, text: item.text, attachments: item.attachments,
+      delivery: item.uncertain ? 'uncertain' : item.autoPaused || !sameQueueTarget(item.target, target) ? 'paused' : undefined,
+    }));
+  }
+
+  private registerTranscriptParticipant(pane: PaneInfo): void {
+    const task = this.collaboration?.getTaskForTab?.(pane.tab_id);
+    if (task && pane.agent_session?.value && !task.participants.some((participant) => sameIdentity(participant, paneIdentity(pane)))) {
+      void this.collaboration.registerParticipant(task.id, pane.pane_id).catch(() => undefined);
+    }
+  }
+
+  private async doPushTranscript(forceFull: boolean): Promise<void> {
     const paneId = this.openPaneId;
     if (!paneId) return;
     const pane = this.pane(paneId);
     if (!pane) {
+      this.transcriptInitialized?.delete(paneId);
+      this.deliveredTranscripts?.delete(paneId);
+      this.stopTranscriptWatcher();
       this.post({
         type: 'transcript',
-        transcript: { paneId, source: 'terminal', messages: [{ role: 'notice', text: t("This pane is closed.") }] },
+        transcript: { paneId, source: 'terminal', messages: [{ id: `notice:${paneId}:closed`, role: 'notice', text: t("This pane is closed.") }] },
       });
       return;
     }
-    let transcript: Transcript;
-    try {
-      transcript = await this.transcripts.read(pane);
-    } catch (error) {
-      transcript = { paneId, source: 'terminal', messages: [{ role: 'notice', text: describe(error) }] };
+
+    const delivered = this.deliveredTranscripts?.get(paneId) ?? this.transcriptSnapshots.get(paneId)?.transcript;
+    const canDelta = !forceFull
+      && Boolean(this.transcriptInitialized?.has(paneId))
+      && Boolean(delivered)
+      && typeof this.transcripts?.readDelta === 'function';
+
+    if (!canDelta) {
+      let transcript: Transcript;
+      try {
+        transcript = typeof this.transcripts.readStreamSnapshot === 'function'
+          ? await this.transcripts.readStreamSnapshot(pane)
+          : await this.transcripts.read(pane);
+      } catch (error) {
+        transcript = { paneId, source: 'terminal', messages: [{ id: `notice:${paneId}:error`, role: 'notice', text: describe(error) }] };
+      }
+      await this.publishFullTranscript(pane, transcript);
+      return;
     }
+
+    const prev = delivered!;
+    let delta;
+    try {
+      delta = await this.transcripts.readDelta(pane, prev);
+    } catch (error) {
+      await this.publishFullTranscript(pane, {
+        paneId,
+        source: 'terminal',
+        messages: [{ id: `notice:${paneId}:error`, role: 'notice', text: describe(error) }],
+      });
+      return;
+    }
+
+    if (delta.kind === 'reset') {
+      await this.publishFullTranscript(pane, delta.transcript);
+      return;
+    }
+
+    const memory = this.paneMemory()[paneId];
+    const screenMeta = await this.readScreenMeta(pane);
+    const queue = this.buildQueueView(pane);
+
+    const nextModel = (delta.kind === 'patch' && delta.meta && 'model' in delta.meta ? delta.meta.model : prev.model) ?? memory?.model;
+    const nextEffort = (delta.kind === 'patch' && delta.meta && 'effort' in delta.meta ? delta.meta.effort : prev.effort) ?? memory?.effort;
+    const nextUsage = delta.kind === 'patch' && delta.meta && 'usage' in delta.meta ? delta.meta.usage : prev.usage;
+
+    const meta: TranscriptPatchMeta = {};
+    let hasMeta = false;
+    if (nextModel !== prev.model) { meta.model = nextModel ?? null; hasMeta = true; }
+    if (nextEffort !== prev.effort) { meta.effort = nextEffort ?? null; hasMeta = true; }
+    if (!sameJson(nextUsage, prev.usage)) { meta.usage = nextUsage ?? null; hasMeta = true; }
+    if (!sameJson(queue, prev.queue)) { meta.queue = queue; hasMeta = true; }
+    if (!sameJson(screenMeta.dialog ?? [], prev.dialog ?? [])) {
+      meta.dialog = screenMeta.dialog?.length ? screenMeta.dialog : null;
+      meta.dialogTitle = screenMeta.dialogTitle ?? null;
+      meta.dialogQuestion = screenMeta.dialogQuestion ?? null;
+      hasMeta = true;
+    } else if (screenMeta.dialogTitle !== prev.dialogTitle || screenMeta.dialogQuestion !== prev.dialogQuestion) {
+      meta.dialogTitle = screenMeta.dialogTitle ?? null;
+      meta.dialogQuestion = screenMeta.dialogQuestion ?? null;
+      hasMeta = true;
+    }
+    if (screenMeta.screen !== prev.screen) {
+      meta.screen = screenMeta.screen ?? null;
+      hasMeta = true;
+    }
+
+    const append = delta.kind === 'patch' ? delta.append : undefined;
+    const updateLast = delta.kind === 'patch' ? delta.updateLast : undefined;
+
+    const nextMessages = prev.messages.slice();
+    if (updateLast && nextMessages.length > 0) {
+      nextMessages[nextMessages.length - 1] = { ...updateLast };
+    }
+    if (append?.length) {
+      nextMessages.push(...append.map((item) => ({ ...item })));
+    }
+    const nextTranscript: Transcript = {
+      ...prev,
+      messages: nextMessages,
+      model: nextModel,
+      effort: nextEffort,
+      usage: nextUsage,
+      queue,
+      dialog: screenMeta.dialog,
+      dialogTitle: screenMeta.dialogTitle,
+      dialogQuestion: screenMeta.dialogQuestion,
+      screen: screenMeta.screen,
+    };
+    this.transcriptSnapshots.set(paneId, { identity: paneIdentity(pane), transcript: nextTranscript });
+    this.registerTranscriptParticipant(pane);
+    this.syncTranscriptWatcher(paneId);
+
+    if (!append?.length && !updateLast && !hasMeta) return;
+    if (this.openPaneId !== paneId) return;
+    const revision = (this.transcriptRevision?.get(paneId) ?? 0) + 1;
+    this.transcriptRevision?.set(paneId, revision);
+    this.deliveredTranscripts?.set(paneId, nextTranscript);
+    this.post({
+      type: 'transcriptPatch',
+      paneId,
+      revision,
+      ...(append?.length ? { append } : {}),
+      ...(updateLast ? { updateLast } : {}),
+      ...(hasMeta ? { meta } : {}),
+    });
+  }
+
+  private async publishFullTranscript(pane: PaneInfo, transcript: Transcript): Promise<void> {
+    const paneId = pane.pane_id;
     const memory = this.paneMemory()[paneId];
     transcript.model ??= memory?.model;
     transcript.effort ??= memory?.effort;
-    // herdr 不一定把確認畫面回報為 blocked（例如信任資料夾畫面是 unknown 或 idle），
-    // 所以只要 pane 有 agent 就讀取畫面，偵測到選項時顯示按鈕。
-    if (pane.agent || this.screenPanes.has(paneId)) {
-      const screen = await this.readScreen(paneId).catch(() => undefined);
-      const prompt = screen && pane.agent ? parsePrompt(screen) : { options: [] };
-      const dialog = prompt.options;
-      if (dialog.length) {
-        transcript.dialog = dialog;
-        transcript.dialogTitle = prompt.title;
-        transcript.dialogQuestion = prompt.question;
-      }
-      if (this.screenPanes.has(paneId) || dialog.length || pane.agent_status === 'blocked') transcript.screen = screen;
+    const screenMeta = await this.readScreenMeta(pane);
+    if (screenMeta.dialog?.length) {
+      transcript.dialog = screenMeta.dialog;
+      transcript.dialogTitle = screenMeta.dialogTitle;
+      transcript.dialogQuestion = screenMeta.dialogQuestion;
     }
-    if (transcript.source === 'dsh') transcript.deepseek = await this.deepseek.read();
-    const target = queueTarget(pane);
-    transcript.queue = (this.queues.get(paneId) ?? []).map((item) => ({
-      id: item.id, text: item.text, attachments: item.attachments,
-      delivery: item.uncertain ? 'uncertain' : item.autoPaused || !sameQueueTarget(item.target, target) ? 'paused' : undefined,
-    }));
+    if (screenMeta.screen !== undefined) transcript.screen = screenMeta.screen;
+    transcript.queue = this.buildQueueView(pane);
     this.transcriptSnapshots.set(paneId, { identity: paneIdentity(pane), transcript });
-    const task = this.collaboration?.getTaskForTab?.(pane.tab_id);
-    if (task && pane.agent_session?.value && !task.participants.some((participant) => sameIdentity(participant, paneIdentity(pane)))) {
-      void this.collaboration.registerParticipant(task.id, paneId).catch(() => undefined);
+    this.registerTranscriptParticipant(pane);
+    this.syncTranscriptWatcher(paneId);
+    if (this.openPaneId === paneId) {
+      this.transcriptInitialized?.add(paneId);
+      this.transcriptRevision?.set(paneId, 0);
+      this.deliveredTranscripts?.set(paneId, transcript);
+      this.post({ type: 'transcript', transcript });
     }
-    if (this.openPaneId === paneId) this.post({ type: 'transcript', transcript });
   }
 
   // ---------- 使用者動作 ----------
@@ -754,31 +1032,20 @@ export class Controller implements vscode.Disposable {
   private async launchPreset(preset: AgentPreset, cwd: string, tabId: string | null, model?: string, effort?: string): Promise<string> {
     const location = { cwd, tabId: tabId ?? undefined, label: preset.label };
     if (preset.command) {
-      if (preset.id === 'deepseek') await this.syncDshPrefs(model, effort);
-      return this.client.launch({ ...location, agent: preset.id === 'deepseek' ? 'dsh-tui' : undefined, line: buildShellCommand(preset, model, effort) });
+      return this.client.launch({ ...location, line: buildShellCommand(preset, model, effort) });
     }
-    const executable = executableForKind(preset.kind);
-    if (!executable) throw new Error(t("Set an executable command for the agent preset {0}.", preset.label));
+    const command = executableForKind(preset.kind);
+    if (!command) throw new Error(t("Set an executable command for the agent preset {0}.", preset.label));
     const args = buildStartArgs(preset, model, effort);
     // hc --skill 要求 Codex 保留終端機環境，讓協作與 SessionStart 能識別目前終端機。
     if (preset.kind === 'codex' && !args.includes('--no-daemon')) args.unshift('--no-daemon');
-    return this.client.launch({ ...location, agent: preset.kind, args: [executable, ...args] });
-  }
-
-  /** 自訂指令啟動前，將選擇的模型與 effort 寫入 ~/.dsh-tui 偏好檔，讓 dsh-tui 啟動時直接套用。 */
-  private async syncDshPrefs(model?: string, effort?: string): Promise<void> {
-    if (!model && !effort) return;
-    const dir = path.join(os.homedir(), '.dsh-tui');
-    await fs.mkdir(dir, { recursive: true }).catch(() => undefined);
-    if (model) {
-      const slash = model.indexOf('/');
-      const provider = slash >= 0 ? model.slice(0, slash) : 'deepseek-official';
-      const id = slash >= 0 ? model.slice(slash + 1) : model;
-      await fs.writeFile(path.join(dir, 'model.json'), JSON.stringify({ provider, model: id }, null, 2)).catch(() => undefined);
+    // Pi 以擴充功能產生的 session ID 啟動，聊天畫面才能找到這個 pane 的對話紀錄。
+    if (preset.kind === 'pi' && !args.some((arg) => /^--(session|session-id|continue|resume|fork|no-session)$|^-[cr]$/.test(arg))) {
+      const session = randomUUID();
+      return this.client.launch({ ...location, agent: preset.kind, session, args: await loginShellArgv([command, '--session-id', session, ...args]) });
     }
-    if (effort) {
-      await fs.writeFile(path.join(dir, 'effort.json'), JSON.stringify({ effort }, null, 2)).catch(() => undefined);
-    }
+    // Herdr Core 不載入使用者的 shell 設定，所以經由登入 shell 啟動，取得相同的 PATH 與 API 金鑰。
+    return this.client.launch({ ...location, agent: preset.kind, args: await loginShellArgv([command, ...args]) });
   }
 
   /**
@@ -970,6 +1237,140 @@ export class Controller implements vscode.Disposable {
     await this.pushTranscript();
   }
 
+  // ---------- 終端機抽屜（xterm attach） ----------
+
+  /** webview 訂閱某 pane 的 framed attach 串流（抽屜開啟時）。observe=true 為唯讀鏡像。 */
+  async subscribeTerminal(paneId: string, observe = true): Promise<void> {
+    const pane = this.pane(paneId);
+    if (!pane) throw new Error(t("This pane is closed."));
+    this.terminalSubscribed = paneId;
+    if (this.terminalStream?.paneId === paneId) {
+      // 已訂閱同一 pane（例如重複的 subscribe）：不重複附接。observe 變更由呼叫端先 unsubscribe 再 subscribe。
+      return;
+    }
+    this.teardownTerminalStream();
+    const { cols, rows } = await this.client.terminalSize(paneId).catch(() => ({ cols: 80, rows: 24 }));
+    let stream: AttachStream;
+    try {
+      stream = await this.client.attach(paneId, { cols, rows, observe });
+    } catch (error) {
+      this.terminalSubscribed = null;
+      this.post({ type: 'terminalFrame', paneId, seq: 1, close: describe(error) });
+      throw error;
+    }
+    // 同 pane 可能在 await 期間被切走或重訂。
+    if (this.terminalSubscribed !== paneId) {
+      stream.close();
+      return;
+    }
+    this.terminalStream = { paneId, stream, seq: 0, pendingBytes: new Map(), identity: paneIdentity(pane) };
+    stream.onData((data) => this.forwardTerminalData(paneId, data));
+    stream.onResize((c, r) => {
+      const ts = this.terminalStream;
+      if (!ts || ts.paneId !== paneId) return;
+      const seq = ts.seq + 1;
+      ts.seq = seq;
+      this.post({ type: 'terminalFrame', paneId, seq, cols: c, rows: r });
+    });
+    stream.onClose((reason) => this.handleTerminalStreamClose(paneId, reason));
+    // 先套尺寸（reset），後續 DATA（first paint）依序到達。
+    const seq = this.terminalStream.seq + 1;
+    this.terminalStream.seq = seq;
+    this.post({ type: 'terminalFrame', paneId, seq, reset: true, cols, rows });
+  }
+
+  /** webview 關閉抽屜或切走 pane 時釋放串流。 */
+  unsubscribeTerminal(paneId: string): void {
+    if (this.terminalSubscribed === paneId) this.terminalSubscribed = null;
+    if (this.terminalStream?.paneId === paneId) this.teardownTerminalStream();
+  }
+
+  /** WebviewView 被銷毀/隱藏時，釋放所有終端機訂閱。 */
+  releaseTerminal(): void {
+    this.terminalSubscribed = null;
+    this.teardownTerminalStream();
+  }
+
+  /** 已寫入 xterm 的位元組回報：累計 credit 推進背壓。 */
+  terminalAck(paneId: string, seq: number): void {
+    const ts = this.terminalStream;
+    if (!ts || ts.paneId !== paneId) return;
+    let bytes = 0;
+    for (const [s, n] of ts.pendingBytes) {
+      if (s <= seq) {
+        bytes += n;
+        ts.pendingBytes.delete(s);
+      }
+    }
+    if (bytes > 0) ts.stream.credit(bytes);
+  }
+
+  /**
+   * xterm 打字透傳。共用寫入權限與互斥：
+   * - 投遞中或原生終端機占用時暫停（避免雙 client 同時操作同一回合）；
+   * - 協作唯讀（plannerReadOnly）時拒收；
+   * - 附接後 session 身分已變（restarted）時拒收，等重連。
+   */
+  async terminalInput(paneId: string, data: string): Promise<void> {
+    const ts = this.terminalStream;
+    if (!ts || ts.paneId !== paneId) return;
+    const pane = this.pane(paneId);
+    if (!pane) return;
+    if (this.delivering.has(paneId) || this.nativeTerminals.hasActive(paneId)) return;
+    if (this.plannerReadOnly(paneId)) return;
+    if (ts.identity && !sameIdentity(ts.identity, paneIdentity(pane))) return;
+    ts.stream.write(data);
+  }
+
+  /** 在 VS Code Editor 開啟原生 `hc attach` 終端機（全互動逃生艙）。 */
+  async openNativeTerminal(paneId: string): Promise<void> {
+    const pane = this.pane(paneId);
+    if (!pane) throw new Error(t("This pane is closed."));
+    // 共用寫入權限：協作唯讀不給打字入口。
+    this.assertPlannerWritable(paneId);
+    // 投遞中不開第二個 client，避免同時操作同一回合。
+    if (this.delivering.has(paneId)) {
+      throw new Error(t("A message is already being sent to this terminal. Wait for it to finish before opening the terminal."));
+    }
+    // 原生終端機與 webview 同時寫入會搶同一回合；先把 webview 抽屜的寫入讓給原生。
+    this.unsubscribeTerminal(paneId);
+    this.nativeTerminals.open(paneId, pane.label ?? pane.name ?? pane.agent ?? undefined);
+  }
+
+  private forwardTerminalData(paneId: string, data: string): void {
+    const ts = this.terminalStream;
+    if (!ts || ts.paneId !== paneId) return;
+    const seq = ts.seq + 1;
+    ts.seq = seq;
+    ts.pendingBytes.set(seq, Buffer.byteLength(data, 'utf8'));
+    this.post({ type: 'terminalFrame', paneId, seq, data });
+  }
+
+  private handleTerminalStreamClose(paneId: string, reason?: string): void {
+    const ts = this.terminalStream;
+    if (!ts || ts.paneId !== paneId) return;
+    this.terminalStream = null;
+    this.post({ type: 'terminalFrame', paneId, seq: ts.seq + 1, close: reason ?? '' });
+    // 串流因 loss/restarted 結束：若 webview 仍訂閱此 pane，自動重連。
+    if (this.terminalSubscribed === paneId) this.scheduleTerminalReattach(paneId);
+  }
+
+  private scheduleTerminalReattach(paneId: string): void {
+    clearTimeout(this.terminalReattachTimer);
+    this.terminalReattachTimer = setTimeout(() => {
+      if (this.terminalSubscribed === paneId && !this.terminalStream) {
+        void this.subscribeTerminal(paneId).catch(() => undefined);
+      }
+    }, 1500);
+  }
+
+  private teardownTerminalStream(): void {
+    clearTimeout(this.terminalReattachTimer);
+    const ts = this.terminalStream;
+    this.terminalStream = null;
+    if (ts) ts.stream.close();
+  }
+
   private async readScreen(paneId: string): Promise<string> {
     return (await this.client.readScreen(paneId)).trimEnd();
   }
@@ -1075,7 +1476,8 @@ export class Controller implements vscode.Disposable {
   async closePane(paneId: string): Promise<void> {
     const pane = this.pane(paneId);
     const name = pane?.label || pane?.name || pane?.agent || paneId;
-    const detail = pane?.agent ? t("The agent in this pane will stop.") : t("This terminal will close.");
+    const lastInSpace = this.client.isLastInSpace(paneId) ? ` ${t("This is the last terminal in its Herdr space, so herdr-app will also close the space.")}` : '';
+    const detail = (pane?.agent ? t("The agent in this pane will stop.") : t("This terminal will close.")) + lastInSpace;
     const choice = await vscode.window.showWarningMessage(t("Close \"{0}\"?", name), { modal: true, detail }, t("Close"));
     if (choice !== t("Close")) return;
     await this.client.closePane(paneId);
@@ -1202,6 +1604,38 @@ export class Controller implements vscode.Disposable {
       content: lines.join('\n\n') || '# Conversation\n',
     });
     await vscode.window.showTextDocument(doc, { preview: false });
+  }
+
+  /**
+   * 開啟檔案（可選跳行）。
+   * 路徑解析順序：絕對路徑 → pane 的 cwd → foreground_cwd → worktree root。
+   * 檔案不存在也開啟（讓 VS Code 建立新檔），但優先選第一個存在者。
+   */
+  async openFile(paneId: string, filePath: string, line?: number): Promise<void> {
+    const pane = this.pane(paneId);
+    const candidates: string[] = [];
+    if (path.isAbsolute(filePath)) {
+      candidates.push(filePath);
+    } else {
+      const root = this.gitRoot ? this.selectedWorktreePath() : undefined;
+      for (const cwd of [pane?.cwd, pane?.foreground_cwd, root]) {
+        if (cwd) candidates.push(path.resolve(cwd, filePath));
+      }
+      if (!candidates.length) candidates.push(path.resolve(filePath));
+    }
+    let resolved = candidates[0];
+    for (const candidate of candidates) {
+      try {
+        if ((await fs.stat(candidate)).isFile()) { resolved = candidate; break; }
+      } catch {
+        // 不存在，試下一個基底。
+      }
+    }
+    const selection = line && line > 0 ? new vscode.Range(line - 1, 0, line - 1, 0) : undefined;
+    await vscode.window.showTextDocument(vscode.Uri.file(resolved), {
+      preview: false,
+      ...(selection ? { selection } : {}),
+    });
   }
 
   private launchCheckout(tabId?: string | null): string {

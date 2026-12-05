@@ -207,6 +207,25 @@ test('skills show provenance and open only a host inventory ID; settings respect
   } finally { await f.window.happyDOM.close(); }
 });
 
+test('agent type is a dropdown and switching it shows that preset\'s models', async () => {
+  const f = fixture();
+  try {
+    Object.assign(f.state, { connected: true, workspaceId: 'w1', workspaceLabel: 'repo', error: null, presets: [
+      { id: 'claude', label: 'Claude', models: ['opus', 'sonnet'], efforts: [], enabled: true },
+      { id: 'pi', label: 'Pi', models: ['deepseek/deepseek-flash'], efforts: [], enabled: true },
+    ] });
+    f.emit({ type: 'state', state: f.state });
+    f.emit({ type: 'navigate', view: 'newAgent' });
+    const models = () => [...f.document.querySelectorAll<DOMSelect>('select[aria-label="Model"]')].flatMap((select) => [...select.options].map((option) => option.value)).filter(Boolean);
+    assert.deepEqual(models(), ['opus', 'sonnet']);
+    const agentType = f.document.querySelector<DOMSelect>('.preset-select')!;
+    agentType.value = 'pi';
+    agentType.dispatchEvent(new f.window.Event('change'));
+    assert.equal(f.document.querySelector<DOMSelect>('.preset-select')!.value, 'pi');
+    assert.deepEqual(models(), ['deepseek/deepseek-flash']);
+  } finally { await f.window.happyDOM.close(); }
+});
+
 test('disabled presets are hidden when adding agents while enabled and terminal choices remain', async () => {
   const f = fixture();
   try {
@@ -216,6 +235,6 @@ test('disabled presets are hidden when adding agents while enabled and terminal 
     ] });
     f.emit({ type: 'state', state: f.state });
     f.emit({ type: 'navigate', view: 'newAgent' });
-    assert.deepEqual([...f.document.querySelectorAll('.preset')].map((element) => element.textContent), ['Claude', 'Terminal']);
+    assert.deepEqual([...f.document.querySelectorAll('.preset-select option')].map((element) => element.textContent), ['Claude', 'Terminal']);
   } finally { await f.window.happyDOM.close(); }
 });

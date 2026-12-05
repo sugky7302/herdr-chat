@@ -32,7 +32,7 @@ export interface HerdrNotice {
   params?: unknown;
 }
 
-function homePath(value: string): string {
+export function homePath(value: string): string {
   return value.replace(/^~(?=$|[\\/])/, os.homedir());
 }
 

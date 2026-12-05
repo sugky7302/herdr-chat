@@ -1,6 +1,5 @@
 // extension 與 webview 共用的訊息格式。
 import type { CollaborationTask } from './collaboration/types';
-import type { DeepseekStatus } from './deepseekUsage';
 import type { AgentPreset } from './presets';
 import type { SettingsScope, SettingsSnapshot } from './settings/types';
 import type { MemoryId, MemoryProvider } from './memory/types';
@@ -69,6 +68,8 @@ export interface ProjectState {
 export type ChatRole = 'user' | 'assistant' | 'tool' | 'terminal' | 'notice';
 
 export interface ChatMessage {
+  /** 跨重讀穩定的訊息識別碼（優先使用來源 ID，無則依 role+前綴雜湊+序號產生）。 */
+  id: string;
   role: ChatRole;
   text: string;
   /** 工具呼叫的名稱，例如 Bash。 */
@@ -77,6 +78,14 @@ export interface ChatMessage {
   timestamp?: number;
   /** 訊息結束時間（Unix 毫秒，合併多筆訊息時使用）。 */
   endTimestamp?: number;
+  /** 完整工具輸入（tool card 展開時顯示；text 仍為摺疊用的摘要行）。 */
+  toolInput?: string;
+  /** toolInput 過大被截斷時為 true。 */
+  toolInputTruncated?: boolean;
+  /** 工具輸出（tool result，預設摺疊、可展開）。 */
+  toolResult?: string;
+  /** 結構化 unified diff。 */
+  diff?: { path: string; hunks: string };
 }
 
 export interface Usage {
@@ -114,13 +123,11 @@ export interface QueuedView {
 
 export interface Transcript {
   paneId: string;
-  source: 'claude' | 'codex' | 'agy' | 'dsh' | 'terminal';
+  source: 'claude' | 'codex' | 'agy' | 'pi' | 'terminal';
   messages: ChatMessage[];
   model?: string;
   effort?: string;
   usage?: Usage;
-  /** DeepSeek 餘額與估算花費。只有 dsh 對話才有。 */
-  deepseek?: DeepseekStatus;
   /** 等待送出的訊息（agent 工作中時排隊）。 */
   queue?: QueuedView[];
   /** agent 跳出的確認畫面中的選項。 */
@@ -131,11 +138,36 @@ export interface Transcript {
   screen?: string;
 }
 
+/**
+ * transcriptPatch 的中繼資料差量。
+ * 明確清除欄位時使用 null（避免 undefined 在 JSON 序列化時被省略導致舊值殘留）。
+ */
+export interface TranscriptPatchMeta {
+  model?: string | null;
+  effort?: string | null;
+  usage?: Usage | null;
+  queue?: QueuedView[];
+  dialog?: Transcript['dialog'] | null;
+  dialogTitle?: string | null;
+  dialogQuestion?: string | null;
+  screen?: string | null;
+}
+
+export interface TranscriptPatch {
+  type: 'transcriptPatch';
+  paneId: string;
+  revision: number;
+  append?: ChatMessage[];
+  updateLast?: ChatMessage;
+  meta?: TranscriptPatchMeta;
+}
+
 export type ToWebview =
   | { type: 'state'; state: ProjectState }
   | { type: 'collaborationState'; tasks: CollaborationTask[] }
   | { type: 'taskOperation'; tabId: string; operationId: string; kind: 'memory' | 'handoff' | 'delegate' | 'planner' | 'checkpoint' | 'answer'; error?: string; memoryId?: MemoryId; checkpoint?: string }
   | { type: 'transcript'; transcript: Transcript }
+  | TranscriptPatch
   | { type: 'navigate'; view: 'history' | 'newAgent' | 'settings' }
   | { type: 'cycleAgent'; delta: 1 | -1 }
   | { type: 'settingsState'; requestId: string; snapshot?: SettingsSnapshot; error?: string }
@@ -145,7 +177,21 @@ export type ToWebview =
   | { type: 'attachments'; paneId: string; paths: string[] }
   | { type: 'queuedUpdated'; paneId: string; id: number; error?: string }
   | { type: 'busy'; busy: boolean; text?: string }
-  | { type: 'error'; text: string };
+  | { type: 'error'; text: string }
+  | {
+      type: 'terminalFrame';
+      paneId: string;
+      /** 每次推送到 webview 的串流序號（由 host 遞增）。 */
+      seq: number;
+      /** 重置畫面並套用 cols/rows（新訂閱或重連時）。 */
+      reset?: boolean;
+      cols?: number;
+      rows?: number;
+      /** VT 位元組（含 ANSI）。 */
+      data?: string;
+      /** 串流結束原因（JSON 字串或人可讀文字）。 */
+      close?: string;
+    };
 
 export type FromWebview =
   | { type: 'ready' }
@@ -191,6 +237,11 @@ export type FromWebview =
   | { type: 'interrupt'; paneId: string }
   | { type: 'keys'; paneId: string; keys: string[] }
   | { type: 'showScreen'; paneId: string; show: boolean }
+  | { type: 'terminalSubscribe'; paneId: string; observe?: boolean }
+  | { type: 'terminalUnsubscribe'; paneId: string }
+  | { type: 'terminalAck'; paneId: string; seq: number }
+  | { type: 'terminalInput'; paneId: string; data: string }
+  | { type: 'openNativeTerminal'; paneId: string }
   | { type: 'switchWorktree'; path: string }
   | { type: 'createWorktree'; branch: string }
   | { type: 'createWorkspace' }
@@ -202,4 +253,5 @@ export type FromWebview =
   | { type: 'openSkillFile'; skillId: string }
   | { type: 'openVSCodeSettings' }
   | { type: 'openSettings' }
-  | { type: 'exportConversation'; paneId: string };
+  | { type: 'exportConversation'; paneId: string }
+  | { type: 'openFile'; paneId: string; path: string; line?: number };

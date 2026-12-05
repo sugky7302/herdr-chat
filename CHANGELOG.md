@@ -1,5 +1,19 @@
 # 版本紀錄
 
+## Unreleased
+
+### 導入 Pi，移除 DeepSeek
+
+- 新增 Pi 內建選項。啟動參數為 `--model` 與 `--thinking`，對話中以 `/model` 與 `/thinking` 切換。
+- 擴充功能以 `--session-id` 啟動 Pi。聊天畫面讀取 `~/.pi/agent/sessions` 的對話紀錄，只顯示目前分支。
+- `/` 選單列出 Pi 的內建指令、prompt template 與 `/skill:名稱` 形式的 skill。
+- 移除 DeepSeek Harness（`dsh-tui`）的內建選項、對話紀錄解析與額度顯示。
+- 使用者設定中既有的 DeepSeek 選項會保留，並以一般自訂指令啟動。
+
+### 修正
+
+- 桌面視窗未開啟、尚未接手終端機或版面不一致時，刪除 agent 或 tab 改由 Herdr Core 直接結束終端機。之前會顯示「請開啟 Herdr 桌面視窗」並拒絕刪除。
+
 ## 0.5.4 — 2026-12-04
 
 ### 本機記憶與選配整合

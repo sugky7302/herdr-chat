@@ -183,15 +183,17 @@ test('Claude completion respects frontmatter names and hides automatic-only skil
   assert.equal((await commands.list('claude', root, [], 'global-review'))[0]?.insert, '/global-review ');
 });
 
-test('DeepSeek completion uses the shared scanner for its project and user skill directories', async (t) => {
+test('Pi completion lists project and user skills as /skill:name and its prompt templates', async (t) => {
   const f = await fixture(t);
-  await f.write('project/.github/skills/review/SKILL.md', '---\nname: project-review\ndescription: GitHub project skill\n---\n');
+  await f.write('project/.pi/skills/review/SKILL.md', '---\nname: project-review\ndescription: Pi project skill\n---\n');
   await f.write('project/.agents/skills/check/SKILL.md', '---\nname: project-check\ndescription: Agents project skill\n---\n');
   await f.write('home/.agents/skills/shared/SKILL.md', '---\nname: user-check\ndescription: User skill\n---\n');
-  for (const kind of ['dsh', 'dsh-tui']) {
-    const commands = new Commands({ get: (_key: string, fallback: unknown) => fallback }, { homeDir: path.join(f.base, 'home'), env: {} });
-    for (const name of ['project-review', 'project-check', 'user-check']) {
-      assert.equal((await commands.list(kind, path.join(f.base, 'project'), [], name))[0]?.insert, `/${name} `);
-    }
+  await f.write('home/.pi/agent/skills/mine/SKILL.md', '---\nname: user-pi\ndescription: Pi user skill\n---\n');
+  await f.write('home/.pi/agent/prompts/fix.md', 'Fix it');
+  const commands = new Commands({ get: (_key: string, fallback: unknown) => fallback }, { homeDir: path.join(f.base, 'home'), env: {} });
+  for (const name of ['project-review', 'project-check', 'user-check', 'user-pi']) {
+    assert.equal((await commands.list('pi', path.join(f.base, 'project'), [], name))[0]?.insert, `/skill:${name} `);
   }
+  assert.equal((await commands.list('pi', path.join(f.base, 'project'), [], 'fix'))[0]?.insert, '/fix ');
+  assert.ok((await commands.list('pi', path.join(f.base, 'project'), [], 'thinking')).some((item: { insert: string }) => item.insert === '/thinking '));
 });

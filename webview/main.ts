@@ -11,6 +11,7 @@ import type {
 import { ChatView, type Draft } from './chat';
 import { TaskView, type TaskUiState } from './task';
 import { SettingsView } from './settings';
+import { TerminalDrawer } from './terminalDrawer';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: FromWebview): void;
@@ -68,6 +69,8 @@ function changeRoute(next: Route): void {
   errorText = null;
   persist();
   if (next.view !== 'pane' && next.view !== 'tab') send({ type: 'openPane', paneId: null });
+  if (next.view === 'pane') terminalDrawer.syncPane(next.paneId);
+  else if (terminalDrawer.isOpen) terminalDrawer.close(true);
   render();
 }
 
@@ -86,6 +89,9 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
     case 'transcript':
       if (taskView.acceptsTranscript(message.transcript.paneId)) chat.setTranscript(message.transcript);
       break;
+    case 'transcriptPatch':
+      if (taskView.acceptsTranscript(message.paneId)) chat.applyPatch(message);
+      break;
     case 'collaborationState':
       taskView.setTasks(message.tasks);
       render();
@@ -95,6 +101,9 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
       break;
     case 'queuedUpdated':
       chat.finishQueueEdit(message.paneId, message.id, message.error);
+      break;
+    case 'terminalFrame':
+      terminalDrawer.handleFrame(message);
       break;
     case 'completions':
       chat.onCompletions(message.requestId, message.items);
@@ -542,22 +551,22 @@ function renderNewAgent(tabId: string | null): HTMLElement {
       'div',
       { class: 'form' },
       h(
-        'div',
-        { class: 'preset-grid', role: 'radiogroup', 'aria-label': t("Agent type") },
-        ...presets.map((item) =>
-          h(
-            'button',
-            {
-              class: `preset ${item.id === preset?.id ? 'selected' : ''}`,
-              role: 'radio',
-              'aria-checked': String(item.id === preset?.id),
-              onclick: () => {
-                newAgentChoice = { presetId: item.id, model: item.defaultModel, effort: item.defaultEffort };
-                render();
-              },
+        'label',
+        {},
+        t("Agent type"),
+        h(
+          'select',
+          {
+            class: 'preset-select',
+            'aria-label': t("Agent type"),
+            onchange: (event: Event) => {
+              const item = presets.find((candidate) => candidate.id === (event.target as HTMLSelectElement).value);
+              if (!item) return;
+              newAgentChoice = { presetId: item.id, model: item.defaultModel, effort: item.defaultEffort };
+              render();
             },
-            item.label,
-          ),
+          },
+          ...presets.map((item) => h('option', { value: item.id, selected: item.id === preset?.id }, item.label)),
         ),
       ),
       h('label', {}, t("Destination"), targetSelect),
@@ -607,6 +616,8 @@ function renderNewAgent(tabId: string | null): HTMLElement {
 
 // ---------- 對話頁 ----------
 
+const terminalDrawer: TerminalDrawer = new TerminalDrawer(send, () => render());
+
 const chat: ChatView = new ChatView({
   send,
   persist,
@@ -615,6 +626,7 @@ const chat: ChatView = new ChatView({
   agent: (paneId) => findAgent(paneId)?.agent,
   preset: presetFor,
   drafts,
+  terminalDrawer,
   saveMemory: (paneId, message, messageIndex, selectedText) => taskView.openMemory(paneId, message, messageIndex, selectedText),
   readOnly: (paneId) => taskView.readOnlyReason(paneId),
 });
@@ -657,6 +669,30 @@ function renderPaneToolbar(paneId: string): HTMLElement {
         },
         icon('terminal'),
       ),
+      h(
+        'button',
+        {
+          class: `icon-button ${terminalDrawer.isOpen && terminalDrawer.currentPaneId() === paneId ? 'toggled' : ''}`,
+          title: t("Toggle live terminal (ANSI)"),
+          'aria-label': t("Toggle live terminal (ANSI)"),
+          'aria-pressed': String(terminalDrawer.isOpen && terminalDrawer.currentPaneId() === paneId),
+          onclick: () => terminalDrawer.toggle(paneId),
+        },
+        icon('monitor'),
+      ),
+      h(
+        'button',
+        {
+          class: 'icon-button',
+          title: t("Open in VS Code terminal (hc attach)"),
+          'aria-label': t("Open in VS Code terminal (hc attach)"),
+          onclick: () => {
+            if (terminalDrawer.isOpen) terminalDrawer.close();
+            send({ type: 'openNativeTerminal', paneId });
+          },
+        },
+        icon('external'),
+      ),
       h('button', { class: 'icon-button', title: t("Rename"), 'aria-label': t("Rename"), onclick: () => send({ type: 'renamePane', paneId }) }, icon('edit')),
       h('button', { class: 'icon-button', title: t("Close pane"), 'aria-label': t("Close pane"), onclick: () => send({ type: 'closePane', paneId }) }, icon('trash')),
       h('button', { class: 'icon-button', title: t("Focus this pane in herdr"), 'aria-label': t("Focus this pane in herdr"), onclick: () => send({ type: 'focusPaneInHerdr', paneId }) }, icon('focus')),
@@ -665,7 +701,11 @@ function renderPaneToolbar(paneId: string): HTMLElement {
 
 function renderPane(paneId: string): HTMLElement {
   const found = findAgent(paneId);
-  return found ? taskView.mount(found.tab, paneId) : h('main', { class: 'empty' }, h('span', { class: 'spinner' }), t("Loading agent…"));
+  if (found) {
+    terminalDrawer.syncPane(paneId);
+    return taskView.mount(found.tab, paneId);
+  }
+  return h('main', { class: 'empty' }, h('span', { class: 'spinner' }), t("Loading agent…"));
 }
 
 document.addEventListener('click', (event) => {

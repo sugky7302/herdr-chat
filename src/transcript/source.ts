@@ -1,18 +1,42 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
 import type { PaneInfo } from '../herdr/types';
-import type { Transcript } from '../shared';
-import { claudeProjectDirName, parseAgy, parseClaude, parseCodex, parseDsh, type ParsedTranscript } from './parse';
+import type { ChatMessage, Transcript, Usage } from '../shared';
+import {
+  claudeProjectDirName,
+  parseAgy,
+  parseClaude,
+  parseCodex,
+  parsePi,
+  type NativeTranscriptSource,
+  type ParsedMeta,
+  type ParsedTranscript,
+} from './parse';
+import { TranscriptTailer } from './tailer';
 import { readStatus } from '../claudeUsage';
 
-interface CacheEntry {
+interface ReadCacheEntry {
   file: string;
+  source: NativeTranscriptSource;
   mtimeMs: number;
   size: number;
   parsed: ParsedTranscript;
 }
+
+function parseBySource(source: NativeTranscriptSource, raw: string): ParsedTranscript {
+  switch (source) {
+    case 'claude': return parseClaude(raw);
+    case 'codex': return parseCodex(raw);
+    case 'agy': return parseAgy(raw);
+    case 'pi': return parsePi(raw);
+  }
+}
+
+export type SourceDelta =
+  | { kind: 'noop' }
+  | { kind: 'reset'; transcript: Transcript }
+  | { kind: 'patch'; paneId: string; append?: ChatMessage[]; updateLast?: ChatMessage; meta?: ParsedMeta };
 
 interface TranscriptTerminal {
   readScreen(paneId: string, lines?: number): Promise<string>;
@@ -21,83 +45,212 @@ interface TranscriptTerminal {
 
 /**
  * 依照 pane 的 agent 種類讀取對話紀錄。
- * Claude 與 Codex 讀原生 JSONL 紀錄；其他 agent 或找不到紀錄時讀終端機文字。
+ * - read()：旁路／一次性讀取（交接檢查點、模型切換、匯出等），使用獨立快取，不推進 webview 串流游標。
+ * - readStreamSnapshot() / readDelta()：專供 webview 對話串流使用，以最後送達的基準快照計算增量。
  */
 export class TranscriptSource {
-  private cache = new Map<string, CacheEntry>();
+  private readonly tailer = new TranscriptTailer();
+  private readonly readCache = new Map<string, ReadCacheEntry>();
+  private readonly terminalCache = new Map<string, string>();
+  private readonly claudeStatusKey = new Map<string, string>();
+  private readonly terminal: TranscriptTerminal;
+  private readonly terminalLines: () => number;
 
   constructor(
-    private readonly terminal: TranscriptTerminal,
-    private readonly terminalLines: () => number,
-  ) {}
+    terminal: TranscriptTerminal,
+    terminalLines: () => number,
+  ) {
+    this.terminal = terminal;
+    this.terminalLines = terminalLines;
+  }
 
+  activeFile(paneId: string): string | undefined {
+    return this.tailer.activeFile(paneId);
+  }
+
+  clear(paneId?: string): void {
+    this.tailer.clear(paneId);
+    if (paneId === undefined) {
+      this.readCache.clear();
+      this.terminalCache.clear();
+      this.claudeStatusKey.clear();
+    } else {
+      this.readCache.delete(paneId);
+      this.terminalCache.delete(paneId);
+      this.claudeStatusKey.delete(paneId);
+    }
+  }
+
+  /**
+   * 旁路全量讀取（不推進 webview 串流 tailer 游標）。
+   * 供交接檢查點、模型／effort 切換檢查、匯出對話等非串流路徑使用。
+   */
   async read(pane: PaneInfo, includeHistory = false): Promise<Transcript> {
-    const kind = pane.agent ?? null;
     try {
-      if (kind === 'claude') {
-        const file = await this.findClaudeFile(pane);
-        if (file) return this.withClaudeStatus(pane, await this.fromFile(pane.pane_id, 'claude', file, parseClaude));
-      } else if (kind === 'codex') {
-        const file = await this.findCodexFile(pane);
-        if (file) return this.fromFile(pane.pane_id, 'codex', file, parseCodex);
-      } else if (kind === 'agy') {
-        const file = await this.findAgyFile(pane);
-        if (file) return this.fromFile(pane.pane_id, 'agy', file, parseAgy);
-      } else if (kind === 'dsh' || kind === 'dsh-tui') {
-        const file = await this.findDshFile(pane);
-        if (file) return this.withDshStatus(file, await this.fromFile(pane.pane_id, 'dsh', file, parseDsh));
+      const target = await this.resolveNativeFile(pane);
+      if (target) {
+        const parsed = await this.readCachedFile(pane.pane_id, target.source, target.file);
+        const transcript: Transcript = { paneId: pane.pane_id, source: target.source, ...parsed };
+        return target.source === 'claude' ? this.withClaudeStatus(pane, transcript, false) : transcript;
       }
     } catch {
       // 讀不到原生紀錄時改用終端機文字。
     }
-    return this.fromTerminal(pane, includeHistory);
+    this.readCache.delete(pane.pane_id);
+    return this.fromTerminal(pane, includeHistory, false);
+  }
+
+  /**
+   * Webview 串流初始化／重置快照：同步初始化 tailer byte offset 並回傳完整 Transcript。
+   */
+  async readStreamSnapshot(pane: PaneInfo): Promise<Transcript> {
+    try {
+      const target = await this.resolveNativeFile(pane);
+      if (target) {
+        this.terminalCache.delete(pane.pane_id);
+        const parsed = await this.tailer.readFull(pane.pane_id, target.source, target.file);
+        const transcript: Transcript = { paneId: pane.pane_id, source: target.source, ...parsed };
+        return target.source === 'claude' ? this.withClaudeStatus(pane, transcript, true) : transcript;
+      }
+    } catch {
+      // 讀不到原生紀錄時改用終端機文字。
+    }
+    this.tailer.clear(pane.pane_id);
+    this.claudeStatusKey.delete(pane.pane_id);
+    return this.fromTerminal(pane, false, true);
+  }
+
+  /**
+   * 增量讀取：僅從上次 offset 讀取原生 JSONL 追加的區段，並以 baseline（最後送達 webview 的快照）為準計算差量。
+   * 檔案更換、截斷、Pi 切換分支或原生/終端來源切換時回傳 reset，由呼叫端重送全量快照。
+   */
+  async readDelta(pane: PaneInfo, baseline?: Transcript): Promise<SourceDelta> {
+    try {
+      const target = await this.resolveNativeFile(pane);
+      if (target) {
+        const wasTerminal = baseline ? baseline.source === 'terminal' : this.terminalCache.has(pane.pane_id);
+        this.terminalCache.delete(pane.pane_id);
+        const parsedBaseline: ParsedTranscript | undefined = baseline && baseline.source === target.source
+          ? { messages: baseline.messages, model: baseline.model, effort: baseline.effort, usage: baseline.usage }
+          : undefined;
+        const delta = await this.tailer.readDelta(pane.pane_id, target.source, target.file, parsedBaseline);
+        if (wasTerminal || delta.kind === 'reset') {
+          const parsed = delta.kind === 'reset'
+            ? delta.transcript
+            : await this.tailer.readFull(pane.pane_id, target.source, target.file);
+          const base: Transcript = { paneId: pane.pane_id, source: target.source, ...parsed };
+          const transcript = target.source === 'claude' ? await this.withClaudeStatus(pane, base, true) : base;
+          return { kind: 'reset', transcript };
+        }
+
+        let meta: ParsedMeta | undefined = delta.kind === 'patch' && delta.meta ? { ...delta.meta } : undefined;
+        if (target.source === 'claude') {
+          const statusUsage = await this.readClaudeStatusOverlay(pane);
+          const nextStatusKey = statusUsage ? JSON.stringify(statusUsage) : '';
+          const statusChanged = nextStatusKey !== (this.claudeStatusKey.get(pane.pane_id) ?? '');
+          if (statusChanged) this.claudeStatusKey.set(pane.pane_id, nextStatusKey);
+          if (statusUsage && (statusChanged || meta?.usage)) {
+            const baseUsage = meta?.usage ?? (await this.tailer.readFull(pane.pane_id, target.source, target.file)).usage;
+            meta = { ...(meta ?? {}), usage: { ...(baseUsage ?? {}), ...statusUsage } };
+          }
+        }
+
+        if (delta.kind === 'noop' && !meta) return { kind: 'noop' };
+        return {
+          kind: 'patch',
+          paneId: pane.pane_id,
+          ...(delta.kind === 'patch' && delta.append?.length ? { append: delta.append } : {}),
+          ...(delta.kind === 'patch' && delta.updateLast ? { updateLast: delta.updateLast } : {}),
+          ...(meta ? { meta } : {}),
+        };
+      }
+    } catch {
+      // 讀不到原生紀錄時改用終端機文字。
+    }
+
+    const hadNative = baseline ? baseline.source !== 'terminal' : Boolean(this.tailer.activeFile(pane.pane_id));
+    this.tailer.clear(pane.pane_id);
+    this.claudeStatusKey.delete(pane.pane_id);
+    const transcript = await this.fromTerminal(pane, false, true);
+    const text = transcript.messages[0]?.text ?? '';
+    const prevText = baseline?.source === 'terminal' ? (baseline.messages[0]?.text ?? '') : this.terminalCache.get(pane.pane_id);
+    if (!hadNative && prevText === text) return { kind: 'noop' };
+    this.terminalCache.set(pane.pane_id, text);
+    return { kind: 'reset', transcript };
+  }
+
+  private async readCachedFile(paneId: string, source: NativeTranscriptSource, file: string): Promise<ParsedTranscript> {
+    const stat = await fs.stat(file);
+    let entry = this.readCache.get(paneId);
+    if (!entry || entry.file !== file || entry.source !== source || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
+      const raw = await fs.readFile(file, 'utf8');
+      const parsed = parseBySource(source, raw);
+      entry = { file, source, mtimeMs: stat.mtimeMs, size: stat.size, parsed };
+      this.readCache.set(paneId, entry);
+    }
+    return {
+      messages: entry.parsed.messages.map((item) => ({ ...item })),
+      model: entry.parsed.model,
+      effort: entry.parsed.effort,
+      usage: entry.parsed.usage ? { ...entry.parsed.usage } : undefined,
+    };
+  }
+
+  private async resolveNativeFile(pane: PaneInfo): Promise<{ source: NativeTranscriptSource; file: string } | null> {
+    const kind = pane.agent ?? null;
+    if (kind === 'claude') {
+      const file = await this.findClaudeFile(pane);
+      return file ? { source: 'claude', file } : null;
+    }
+    if (kind === 'codex') {
+      const file = await this.findCodexFile(pane);
+      return file ? { source: 'codex', file } : null;
+    }
+    if (kind === 'agy') {
+      const file = await this.findAgyFile(pane);
+      return file ? { source: 'agy', file } : null;
+    }
+    if (kind === 'pi') {
+      const file = await this.findPiFile(pane);
+      return file ? { source: 'pi', file } : null;
+    }
+    return null;
+  }
+
+  private async readClaudeStatusOverlay(pane: PaneInfo): Promise<Partial<Usage> | null> {
+    const sessionId = pane.agent_session?.kind === 'id' ? pane.agent_session.value : undefined;
+    const status = sessionId ? await readStatus(sessionId) : null;
+    if (!status) return null;
+    const overlay: Partial<Usage> = {};
+    if (status.fiveHour) {
+      overlay.rateLimitPercent = status.fiveHour.usedPercent;
+      overlay.rateLimitWindowMinutes = 300;
+      overlay.rateLimitResetsAt = status.fiveHour.resetsAt;
+    }
+    if (status.sevenDay) {
+      overlay.secondaryPercent = status.sevenDay.usedPercent;
+      overlay.secondaryWindowMinutes = 10080;
+      overlay.secondaryResetsAt = status.sevenDay.resetsAt;
+    }
+    if (status.contextWindow) overlay.contextWindow = status.contextWindow;
+    return overlay;
   }
 
   /** 加上 statusline 腳本保存的方案用量（5 小時、7 天）與上下文上限。 */
-  private async withClaudeStatus(pane: PaneInfo, transcript: Transcript): Promise<Transcript> {
-    const sessionId = pane.agent_session?.kind === 'id' ? pane.agent_session.value : undefined;
-    const status = sessionId ? await readStatus(sessionId) : null;
-    if (!status) return transcript;
-    const usage = { ...(transcript.usage ?? {}) };
-    if (status.fiveHour) {
-      usage.rateLimitPercent = status.fiveHour.usedPercent;
-      usage.rateLimitWindowMinutes = 300;
-      usage.rateLimitResetsAt = status.fiveHour.resetsAt;
-    }
-    if (status.sevenDay) {
-      usage.secondaryPercent = status.sevenDay.usedPercent;
-      usage.secondaryWindowMinutes = 10080;
-      usage.secondaryResetsAt = status.sevenDay.resetsAt;
-    }
-    if (status.contextWindow) usage.contextWindow = status.contextWindow;
-    return { ...transcript, usage };
+  private async withClaudeStatus(pane: PaneInfo, transcript: Transcript, updateStreamKey: boolean): Promise<Transcript> {
+    const overlay = await this.readClaudeStatusOverlay(pane);
+    if (updateStreamKey) this.claudeStatusKey.set(pane.pane_id, overlay ? JSON.stringify(overlay) : '');
+    if (!overlay) return transcript;
+    return { ...transcript, usage: { ...(transcript.usage ?? {}), ...overlay } };
   }
 
-  private async fromFile(
-    paneId: string,
-    source: 'claude' | 'codex' | 'agy' | 'dsh',
-    file: string,
-    parse: (text: string) => ParsedTranscript,
-  ): Promise<Transcript> {
-    const stat = await fs.stat(file);
-    let entry = this.cache.get(paneId);
-    if (!entry || entry.file !== file || entry.mtimeMs !== stat.mtimeMs || entry.size !== stat.size) {
-      const raw = file.endsWith('.zstd')
-        ? zstdDecompressSync(await fs.readFile(file)).toString('utf8')
-        : await fs.readFile(file, 'utf8');
-      const parsed = parse(raw);
-      entry = { file, mtimeMs: stat.mtimeMs, size: stat.size, parsed };
-      this.cache.set(paneId, entry);
-    }
-    return { paneId, source, ...entry.parsed };
-  }
-
-  private async fromTerminal(pane: PaneInfo, includeHistory: boolean): Promise<Transcript> {
-    const text = await this.terminal.readScreen(pane.pane_id, includeHistory ? this.terminalLines() : 0);
+  private async fromTerminal(pane: PaneInfo, includeHistory: boolean, updateStreamCache: boolean): Promise<Transcript> {
+    const text = (await this.terminal.readScreen(pane.pane_id, includeHistory ? this.terminalLines() : 0)).replace(/\s+$/, '');
+    if (updateStreamCache) this.terminalCache.set(pane.pane_id, text);
     return {
       paneId: pane.pane_id,
       source: 'terminal',
-      messages: [{ role: 'terminal', text: text.replace(/\s+$/, '') }],
+      messages: [{ id: `terminal:${pane.pane_id}`, role: 'terminal', text }],
     };
   }
 
@@ -147,70 +300,35 @@ export class TranscriptSource {
     return null;
   }
 
-  /** 以明確的 session 或前景程序 PID 對應 DeepSeek 紀錄。 */
-  private async findDshFile(pane: PaneInfo): Promise<string | null> {
+  /** 以啟動時指定的 session ID 找 Pi 紀錄：<session 資料夾>/--<cwd>--/<時間>_<ID>.jsonl。 */
+  private async findPiFile(pane: PaneInfo): Promise<string | null> {
     const session = pane.agent_session;
     if (session?.kind === 'path') return session.value;
-    if (session?.kind === 'id') {
-      const byId = await findDshSessionLogById(session.value);
-      if (byId) return byId;
+    if (session?.kind !== 'id' || !/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(session.value)) return null;
+    const suffix = `_${session.value}.jsonl`;
+    const root = piSessionRoot();
+    const preferred = [pane.cwd, pane.foreground_cwd].filter((cwd): cwd is string => Boolean(cwd)).map(piSessionDirName);
+    const dirs = [...new Set([...preferred, ...await fs.readdir(root).catch(() => [] as string[])])];
+    for (const dir of dirs) {
+      const names = await fs.readdir(path.join(root, dir)).catch(() => [] as string[]);
+      const name = names.filter((item) => item.endsWith(suffix)).sort().pop();
+      if (name) return path.join(root, dir, name);
     }
-    const mountedIds = await this.findMountedDshSessions(pane.pane_id);
-    return mountedIds.length === 1 ? findDshSessionLogById(mountedIds[0]) : null;
+    return null;
   }
+}
 
-  private async findMountedDshSessions(paneId: string): Promise<string[]> {
-    try {
-      const [mountsText, pid] = await Promise.all([
-        fs.readFile(path.join(os.homedir(), '.dsh-tui', 'session-mounts.json'), 'utf8'),
-        this.terminal.foregroundPid(paneId),
-      ]);
-      const mounts = JSON.parse(mountsText);
-      const owners: { pid: number; sessionIds?: string[] }[] = Array.isArray(mounts?.owners) ? mounts.owners : [];
-      if (pid === undefined) return [];
-      return [...new Set(owners.filter((owner) => owner.pid === pid).flatMap((owner) =>
-        Array.isArray(owner.sessionIds) ? owner.sessionIds.filter((id) => typeof id === 'string') : [],
-      ))];
-    } catch {
-      // 忽略讀取失敗。
-    }
-    return [];
-  }
+/** Pi 的 session 根目錄。PI_CODING_AGENT_SESSION_DIR 優先於預設位置。 */
+function piSessionRoot(): string {
+  const custom = process.env.PI_CODING_AGENT_SESSION_DIR?.trim();
+  if (custom) return custom;
+  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), '.pi', 'agent');
+  return path.join(agentDir, 'sessions');
+}
 
-  /** 從 ~/.dsh/storages/session_projcache 與 ~/.dsh-tui 偏好檔補齊 dsh-tui 的模型、effort 與 token 用量。 */
-  private async withDshStatus(file: string, transcript: Transcript): Promise<Transcript> {
-    const sessionId = path.basename(path.dirname(file));
-    const projFile = path.join(os.homedir(), '.dsh', 'storages', 'session_projcache', 'sessions', `${sessionId}.json`);
-    const next = { ...transcript };
-    try {
-      const data = JSON.parse(await fs.readFile(projFile, 'utf8'));
-      const rows = data?.record?.rows ?? {};
-      const sel = rows.modelSelection?.val?.lastUsed;
-      if (typeof sel?.model === 'string' && sel.model) next.model = sel.model;
-      if (typeof sel?.reasoningEffort === 'string' && sel.reasoningEffort) next.effort = sel.reasoningEffort;
-      const tu = rows.tokenUsage?.val;
-      if (tu) {
-        const sumBucket = (b: any) =>
-          (b?.uncachedInputTokens ?? 0) + (b?.cacheReadTokens ?? 0) + (b?.cacheWriteTokens ?? 0) + (b?.outputTokens ?? 0);
-        const contextTokens = tu.last?.buckets ? sumBucket(tu.last.buckets) : next.usage?.contextTokens;
-        const totalTokens = tu.totals ? sumBucket(tu.totals) : next.usage?.totalTokens;
-        const outputTokens = tu.totals?.outputTokens ?? next.usage?.outputTokens;
-        next.usage = {
-          ...(next.usage ?? {}),
-          contextTokens,
-          contextWindow: next.usage?.contextWindow ?? 1_048_576,
-          totalTokens,
-          outputTokens,
-        };
-      }
-    } catch {
-      // 快取不存在時維持從日誌解析出的結果。
-    }
-    const prefs = await readDshPrefs();
-    next.model ??= prefs.model;
-    next.effort ??= prefs.effort;
-    return next;
-  }
+/** 將工作目錄轉成 Pi 的資料夾名稱（例如 /Users/a/b → --Users-a-b--）。 */
+export function piSessionDirName(cwd: string): string {
+  return `--${path.resolve(cwd).replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
 }
 
 async function exists(file: string): Promise<boolean> {
@@ -257,64 +375,4 @@ async function recentCodexFiles(): Promise<string[]> {
     }
   }
   return files.sort((a, b) => b.mtime - a.mtime).map((entry) => entry.file);
-}
-
-function dshSessionRoots(): string[] {
-  const home = os.homedir();
-  const roots: string[] = [];
-  if (process.env.DSH_TUI_SESSION_ROOT?.trim()) roots.push(process.env.DSH_TUI_SESSION_ROOT.trim());
-  const dshHome = process.env.DSH_HOME?.trim() || path.join(home, '.dsh');
-  roots.push(path.join(dshHome, 'sessions'));
-  roots.push(path.join(home, '.dsh-tui', 'sessions'));
-  return [...new Set(roots)];
-}
-
-/** 找出單一 dsh session 資料夾內最新世代的紀錄檔（例如 session.v4.jsonl.zstd）。 */
-async function selectDshGenerationLog(dir: string): Promise<string | null> {
-  const entries = await fs.readdir(dir).catch(() => [] as string[]);
-  let best: { name: string; version: number; compressed: boolean } | null = null;
-  for (const name of entries) {
-    const compressed = name.endsWith('.zstd');
-    const base = compressed ? name.slice(0, -'.zstd'.length) : name;
-    const match = /^session(?:\.v([1-9][0-9]*))?\.jsonl$/.exec(base);
-    if (!match) continue;
-    const version = match[1] ? Number(match[1]) : 0;
-    if (!best || version > best.version || (version === best.version && compressed && !best.compressed)) {
-      best = { name, version, compressed };
-    }
-  }
-  return best ? path.join(dir, best.name) : null;
-}
-
-async function findDshSessionLogById(sessionId: string): Promise<string | null> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(sessionId)) return null;
-  for (const root of dshSessionRoots()) {
-    const workspaces = await fs.readdir(root).catch(() => [] as string[]);
-    for (const ws of workspaces) {
-      for (const candidateId of [sessionId, `session-${sessionId}`]) {
-        const found = await selectDshGenerationLog(path.join(root, ws, candidateId));
-        if (found) return found;
-      }
-    }
-  }
-  return null;
-}
-
-async function readDshPrefs(): Promise<{ model?: string; effort?: string }> {
-  const dir = path.join(os.homedir(), '.dsh-tui');
-  let model: string | undefined;
-  let effort: string | undefined;
-  try {
-    const m = JSON.parse(await fs.readFile(path.join(dir, 'model.json'), 'utf8'));
-    if (typeof m?.model === 'string' && m.model) model = m.model;
-  } catch {
-    // 預設為 deepseek-flash
-  }
-  try {
-    const e = JSON.parse(await fs.readFile(path.join(dir, 'effort.json'), 'utf8'));
-    if (typeof e?.effort === 'string' && e.effort) effort = e.effort;
-  } catch {
-    // 預設為 max
-  }
-  return { model: model ?? 'deepseek-flash', effort: effort ?? 'max' };
 }

@@ -9,8 +9,8 @@ test('啟動參數依序放入固定參數、模型與 effort', () => {
 });
 
 test('自訂指令會正確加上 shell 引號', () => {
-  const preset = { id: 'deepseek', label: 'DeepSeek', command: "'/Applications/DeepSeek Harness.app/bin/dsh'", modelArgs: ['--model', '{model}'] };
-  assert.equal(buildShellCommand(preset, "it's"), `'/Applications/DeepSeek Harness.app/bin/dsh' --model 'it'\\''s'`);
+  const preset = { id: 'custom', label: 'Custom', command: "'/Applications/My Agent.app/bin/agent'", modelArgs: ['--model', '{model}'] };
+  assert.equal(buildShellCommand(preset, "it's"), `'/Applications/My Agent.app/bin/agent' --model 'it'\\''s'`);
 });
 
 test('agent 名稱符合 herdr 規則且不重複', () => {
@@ -36,24 +36,16 @@ test('模型短名稱', () => {
   assert.equal(shortModel('opus'), 'opus');
   assert.equal(shortModel('gpt-6.1-sol'), 'gpt-6.1-sol');
   assert.equal(shortModel('gemini-4-argon-medium'), 'gemini-4-argon');
-  assert.equal(shortModel('deepseek-official/deepseek-flash'), 'deepseek-flash');
+  assert.equal(shortModel('deepseek/deepseek-v4-pro'), 'deepseek-v4-pro');
 });
 
-test('DeepSeek 預設選項自動遷移舊指令並對應 dsh-tui kind', () => {
-  const presets = normalizePresets([
-    {
-      id: 'deepseek',
-      label: 'DeepSeek',
-      command: "'/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'",
-      models: [],
-      efforts: [],
-    },
-  ]);
-  assert.equal(presets[0].command, 'dsh-tui');
-  assert.deepEqual(presets[0].models, ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp']);
-  assert.deepEqual(presets[0].efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
-  assert.equal(presets[0].switchModel, '/model deepseek-official/{model}');
-  assert.equal(presets[0].switchEffort, '/effort {effort}');
-  assert.equal(presetForKind(presets, 'dsh-tui')?.id, 'deepseek');
-  assert.equal(presetForKind(presets, 'dsh')?.id, 'deepseek');
+test('Pi 預設選項以原生 kind 啟動，並用 /model 與 /thinking 切換', async () => {
+  const manifest = JSON.parse(await (await import('node:fs/promises')).readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const presets = normalizePresets(manifest.contributes.configuration.properties['herdr.agentPresets'].default);
+  assert.equal(presets.some((preset) => preset.id === 'deepseek'), false);
+  const pi = presetForKind(presets, 'pi');
+  assert.equal(pi?.id, 'pi');
+  assert.deepEqual(buildStartArgs(pi!, 'deepseek/deepseek-flash', 'high'), ['--model', 'deepseek/deepseek-flash', '--thinking', 'high']);
+  assert.equal(switchCommand(pi!.switchModel, 'model', 'deepseek/deepseek-flash'), '/model deepseek/deepseek-flash');
+  assert.equal(switchCommand(pi!.switchEffort, 'effort', 'max'), '/thinking max');
 });

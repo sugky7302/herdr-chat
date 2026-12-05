@@ -347,23 +347,32 @@
               "switchStyle": "codex-menu"
             },
             {
-              "id": "deepseek",
-              "label": "DeepSeek",
-              "command": "dsh-tui",
+              "id": "pi",
+              "label": "Pi",
+              "kind": "pi",
               "models": [
-                "deepseek-flash",
-                "deepseek-v4-flash",
-                "deepseek-v4-flash-vision-exp"
+                "deepseek/deepseek-v4-pro",
+                "deepseek/deepseek-flash"
               ],
               "efforts": [
+                "off",
+                "minimal",
                 "low",
                 "medium",
                 "high",
                 "xhigh",
                 "max"
               ],
-              "switchModel": "/model deepseek-official/{model}",
-              "switchEffort": "/effort {effort}"
+              "modelArgs": [
+                "--model",
+                "{model}"
+              ],
+              "effortArgs": [
+                "--thinking",
+                "{effort}"
+              ],
+              "switchModel": "/model {model}",
+              "switchEffort": "/thinking {effort}"
             },
             {
               "id": "antigravity",
@@ -406,8 +415,11 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/vscode": "~1.105.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",
+    "highlight.js": "^11.12.0",
     "typescript": "^5.9.0"
   }
 }

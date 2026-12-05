@@ -85,7 +85,7 @@ You can edit:
 
 Disabling a preset removes it from new-agent and automatic-collaborator choices. Existing panes remain available. User and workspace settings are supported; in a multi-folder workspace, project settings use the current project's folder scope. `herdr.agentDefaults` takes precedence over the defaults within a preset.
 
-**Review bundled presets for your operating system, CLI version, and account.** They include example model lists and a macOS-specific DeepSeek command. Model IDs, effort levels, and custom commands are configurable, and their presence in a menu does not guarantee availability.
+**Review bundled presets for your operating system, CLI version, and account.** They include example model lists. The Pi example models use the DeepSeek provider; adjust them to match `pi --list-models`. Model IDs, effort levels, and custom commands are configurable, and their presence in a menu does not guarantee availability.
 
 The catalog lists known CLI presets and links to their setup instructions. Install and authenticate the CLIs you plan to use.
 

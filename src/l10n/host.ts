@@ -2,6 +2,7 @@
 export const hostMessages: Record<string, string> = {
   "(detached) {0}": "（detached）{0}",
   "A message is already being sent to this terminal.": "正在向這個終端機送出訊息。",
+  "A message is already being sent to this terminal. Wait for it to finish before opening the terminal.": "正在向這個終端機送出訊息，請等它完成後再開啟終端機。",
   "A planner handoff is in progress. The previous planning turn is paused.": "規劃者正在交接，原規劃回合已暫停。",
   "Agent preset {0} does not provide a verifiable session for collaboration.": "agent 選項 {0} 無法提供已驗證的協作工作階段。",
   "Attach": "附加",
@@ -42,6 +43,7 @@ export const hostMessages: Record<string, string> = {
   "Terminal": "終端機",
   "The advanced effort menu did not appear.": "沒有出現進階 effort 選單。",
   "The agent in this pane will stop.": "這個 pane 中的 agent 會結束。",
+  "This is the last terminal in its Herdr space, so herdr-app will also close the space.": "這是 Herdr 空間中的最後一個終端機，herdr-app 也會關閉這個空間。",
   "The agent session could not be verified.": "無法確認 agent 工作階段。",
   "The collaboration instructions for this task have been copied. Paste them into the planner.": "已複製這個問題的協作指令，可貼給規劃者。",
   "The confirmation screen has already closed.": "確認畫面已經關閉。",
@@ -77,6 +79,7 @@ export const hostMessages: Record<string, string> = {
   "herdr closed the connection before responding to {0}": "herdr 在回應 {0} 前關閉連線",
   "herdr error": "herdr 錯誤",
   "herdr {0} timed out ({1} ms)": "herdr {0} 逾時（{1} ms）",
+  "herdr hello timed out": "herdr hello 逾時",
   "{0}. Check herdr-core with hc server status.": "{0}。請執行 hc server status 檢查 herdr-core。",
   "{0}. Make sure Herdr is running (run herdr status in a terminal).": "{0}。請確認 herdr 正在執行（終端機執行 herdr status）。"
 };

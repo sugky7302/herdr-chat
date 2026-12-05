@@ -69,7 +69,7 @@ test('沒有可讀紀錄時聊天區保持空白，不顯示終端機文字與�
 });
 
 test('原生紀錄沒有訊息時保持空白，收到可讀訊息後正常顯示', async () => {
-  for (const source of ['claude', 'codex', 'agy', 'dsh']) {
+  for (const source of ['claude', 'codex', 'agy', 'pi']) {
     const f = fixture();
     try {
       f.transcript.source = source;
@@ -289,6 +289,34 @@ test('共用送出表單後，附加檔案與模型選單不會誤送訊息', as
     f.document.querySelectorAll<DOMButton>('.picker-option')[1].click();
     assert.equal(f.sent.filter((message) => message.type === 'send').length, 0);
     assert.equal(input.value, '尚未送出的草稿');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('模型/effort 選單在背景用量更新重新繪製後保持開啟，不會約 3 秒後自動收回', async () => {
+  const f = fixture();
+  try {
+    f.state.presets = [{ id: 'claude', label: 'Claude', models: ['opus', 'sonnet'], efforts: [], canSwitchModel: true, canSwitchEffort: false }];
+    f.state.tabs[0].agents[0].presetId = 'claude'; f.updateState();
+    f.document.querySelector<DOMButton>('.chip-picker')!.click();
+    assert.ok(f.document.querySelector('.picker-menu'), '選單已開啟');
+
+    // 背景用量更新（如同 agent 工作時的 1.5 秒輪詢）觸發重新繪製。
+    f.transcript.usage.contextTokens++; f.updateTranscript();
+    await new Promise((resolve) => f.window.queueMicrotask(resolve));
+    assert.ok(f.document.querySelector('.picker-menu'), '重新繪製後選單保持開啟');
+    assert.equal(f.document.querySelector<DOMButton>('.chip-picker')!.getAttribute('aria-expanded'), 'true');
+
+    // 模擬瀏覽器在舊元素被移除時送出的 focusout：舊 wrap 的延遲 close() 不得誤清 openPicker。
+    const stale = f.document.querySelector<DOMElement>('.chip-picker-wrap')!;
+    f.transcript.usage.contextTokens++; f.updateTranscript();
+    await new Promise((resolve) => f.window.queueMicrotask(resolve));
+    stale.dispatchEvent(new f.window.FocusEvent('focusout', { relatedTarget: null, bubbles: true }));
+    await new Promise((resolve) => f.window.setTimeout(resolve, 0));
+
+    // 再一次背景更新：若 openPicker 被誤清掉，這次就會把選單移除。
+    f.transcript.usage.contextTokens++; f.updateTranscript();
+    await new Promise((resolve) => f.window.queueMicrotask(resolve));
+    assert.ok(f.document.querySelector('.picker-menu'), '多次重新繪製後選單仍保持開啟');
   } finally { await f.window.happyDOM.close(); }
 });
 
@@ -1294,5 +1322,203 @@ test('Agent 回覆的 Markdown table 渲染為 HTML 表格並支援對齊與行�
     assert.equal(tds[1].querySelector('code')?.textContent, '完成');
     assert.equal(tds[3].textContent, '跳脫 | 字元');
     assert.equal(tds[4].querySelector('code')?.textContent, 'a|b', '行內程式碼中的 | 不會切斷儲存格');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('transcriptPatch 增量 append/updateLast/meta 保留既有 DOM 節點，不整棵重建', async () => {
+  const f = fixture();
+  try {
+    f.state.presets = [{ id: 'claude', label: 'Claude', models: ['opus', 'sonnet'], efforts: ['high', 'max'], canSwitchModel: true, canSwitchEffort: true }];
+    f.state.tabs[0].agents[0].presetId = 'claude';
+    f.updateState();
+    f.transcript.messages = [
+      { id: 'u1', role: 'user', text: '第一題' },
+      { id: 'a1', role: 'assistant', text: '第一段回覆' },
+    ];
+    f.updateTranscript();
+
+    const firstExchange = f.messages().querySelector('.exchange')!;
+    const firstUserTurn = firstExchange.querySelector('.turn.user')!;
+    const firstAssistantTurn = firstExchange.querySelector('.turn.assistant')!;
+    const firstMarkdown = firstAssistantTurn.querySelector('.markdown')!;
+
+    // 1. updateLast：原地修補最後一則助理回覆，連同 .markdown 節點本身都保留。
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 1,
+      updateLast: { id: 'a1', role: 'assistant', text: '第一段回覆\n\n第二段串流' },
+    });
+    assert.ok(f.messages().querySelector('.exchange') === firstExchange, 'updateLast 保留 .exchange');
+    assert.ok(f.messages().querySelector('.turn.user') === firstUserTurn, 'updateLast 保留 .turn.user');
+    assert.ok(f.messages().querySelector('.turn.assistant') === firstAssistantTurn, 'updateLast 保留 .turn.assistant');
+    assert.ok(f.messages().querySelector('.markdown') === firstMarkdown, 'updateLast 原地更新 .markdown');
+    assert.match(firstMarkdown.textContent!, /第二段串流/);
+
+    // 2. append：追加新回合時，舊回合所有節點完全保留。
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 2,
+      append: [
+        { id: 'u2', role: 'user', text: '第二題' },
+        { id: 'a2', role: 'assistant', text: '第二題的回覆' },
+      ],
+    });
+    const exchanges = f.messages().querySelectorAll('.exchange');
+    assert.equal(exchanges.length, 2);
+    assert.ok(exchanges[0] === firstExchange, 'append 保留既有 .exchange');
+    assert.ok(exchanges[0].querySelector('.turn.user') === firstUserTurn, 'append 保留既有 .turn.user');
+    assert.ok(exchanges[0].querySelector('.turn.assistant') === firstAssistantTurn, 'append 保留既有 .turn.assistant');
+    assert.ok(exchanges[0].querySelector('.markdown') === firstMarkdown, 'append 保留既有 .markdown');
+    assert.match(exchanges[1].textContent!, /第二題的回覆/);
+
+    // 3. meta：僅更新用量時，工具列與已開啟的 model 下拉選單不被重建。
+    f.document.querySelector<DOMButton>('.chip-picker')!.click();
+    const pickerWrap = f.document.querySelector('.chip-picker-wrap')!;
+    assert.ok(f.document.querySelector('.picker-menu'), '下拉選單已開啟');
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 3,
+      meta: { usage: { contextTokens: 4200, contextWindow: 100_000 } },
+    });
+    assert.ok(f.document.querySelector('.chip-picker-wrap') === pickerWrap, '僅用量 patch 不重建工具列');
+    assert.ok(f.document.querySelector('.picker-menu'), '僅用量 patch 不關閉下拉選單');
+
+    // 4. 過時 revision 應被忽略。
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 2,
+      append: [{ id: 'stale', role: 'assistant', text: '不應出現' }],
+    });
+    assert.doesNotMatch(f.messages().textContent!, /不應出現/);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('transcriptPatch 缺號或 updateLast id 失配時不覆蓋原訊息，並向 host 要求新快照', async () => {
+  const f = fixture();
+  try {
+    f.transcript.messages = [
+      { id: 'u1', role: 'user', text: '問題一' },
+      { id: 'a1', role: 'assistant', text: '原本末則回覆' },
+    ];
+    f.updateTranscript();
+    f.sent.length = 0;
+
+    // 缺號（lastRevision=0，直接收到 rev 2）：不可覆蓋末則，並要求 openPane 重送快照。
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 2,
+      updateLast: { id: 'a1', role: 'assistant', text: '跳號後的覆蓋' },
+    });
+    assert.match(f.messages().textContent!, /原本末則回覆/);
+    assert.doesNotMatch(f.messages().textContent!, /跳號後的覆蓋/);
+    assert.deepEqual(structuredClone(f.sent.filter((m) => m.type === 'openPane')), [{ type: 'openPane', paneId: f.paneId }]);
+
+    // 重送快照後，測試 rev 連續但 updateLast.id 與末則不符：同樣不覆蓋並要求新快照。
+    f.updateTranscript();
+    f.sent.length = 0;
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 1,
+      updateLast: { id: 'unknown-id', role: 'assistant', text: '錯誤目標覆蓋' },
+    });
+    assert.match(f.messages().textContent!, /原本末則回覆/);
+    assert.doesNotMatch(f.messages().textContent!, /錯誤目標覆蓋/);
+    assert.deepEqual(structuredClone(f.sent.filter((m) => m.type === 'openPane')), [{ type: 'openPane', paneId: f.paneId }]);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('transcriptPatch 以 null 清除確認畫面與終端機輸出（經 JSON 往返不殘留）', async () => {
+  const f = fixture();
+  try {
+    f.state.tabs[0].agents[0].status = 'idle';
+    f.updateState();
+    f.transcript.dialog = [{ number: 1, text: 'Yes', highlighted: true }];
+    f.transcript.dialogTitle = '權限確認';
+    f.transcript.dialogQuestion = '允許執行嗎？';
+    f.transcript.screen = '❯ 1. Yes\n';
+    f.updateTranscript();
+    assert.ok(f.document.querySelector('.dialog-card'), '先顯示確認卡片');
+
+    const serialized = JSON.parse(JSON.stringify({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 1,
+      meta: { dialog: null, dialogTitle: null, dialogQuestion: null, screen: null },
+    }));
+    f.emit(serialized);
+    assert.equal(f.document.querySelector('.dialog-card'), null, 'null 清除後應移除確認卡片');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('工具回合追加回覆與串流修補時保留既有 .turn.assistant 與 .turn-log 節點', async () => {
+  const f = fixture();
+  try {
+    f.transcript.messages = [
+      { id: 'u1', role: 'user', text: '跑一下測試' },
+      { id: 't1', role: 'tool', tool: 'Bash', text: 'npm test' },
+    ];
+    f.updateTranscript();
+
+    const turnEl = f.messages().querySelector('.turn.assistant')!;
+    const turnLog = turnEl.querySelector('.turn-log')!;
+    const cmdGroup = turnEl.querySelector('.tool-command-group')!;
+
+    // 追加工具後的助理回覆：外層 .turn.assistant、.turn-log 與 .tool-command-group 都保留原節點。
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 1,
+      append: [{ id: 'a1', role: 'assistant', text: '測試全部通過。' }],
+    });
+    assert.ok(f.messages().querySelector('.turn.assistant') === turnEl, '追加回覆保留既有 .turn.assistant');
+    assert.ok(f.messages().querySelector('.turn-log') === turnLog, '追加回覆保留既有 .turn-log');
+    assert.ok(f.messages().querySelector('.tool-command-group') === cmdGroup, '追加回覆保留既有 .tool-command-group');
+    const replyMd = turnEl.querySelector(':scope > .content > .markdown')!;
+    assert.ok(replyMd, '助理回覆顯示在摺疊區外');
+    assert.match(replyMd.textContent!, /測試全部通過。/);
+
+    // 繼續串流修補該回覆：連同 .markdown 本體也保留原節點。
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 2,
+      updateLast: { id: 'a1', role: 'assistant', text: '測試全部通過。\n\n共 219 項。' },
+    });
+    assert.ok(f.messages().querySelector('.turn.assistant') === turnEl);
+    assert.ok(f.messages().querySelector('.turn-log') === turnLog);
+    assert.ok(turnEl.querySelector(':scope > .content > .markdown') === replyMd);
+    assert.match(replyMd.textContent!, /共 219 項。/);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('只收到佇列 meta patch 時，會同步移除已進入佇列的「傳送中」泡泡', async () => {
+  const f = fixture();
+  try {
+    f.state.tabs[0].agents[0].status = 'idle';
+    f.updateState();
+    f.transcript.messages = [{ id: 'a0', role: 'assistant', text: '準備好了。' }];
+    f.updateTranscript();
+
+    const input = f.input();
+    input.value = '稍後執行的指令';
+    input.dispatchEvent(new f.window.Event('input'));
+    f.document.querySelector<DOMButton>('button.send-button')!.click();
+    assert.ok(f.messages().querySelector('.turn.user.pending'), '送出後先顯示傳送中泡泡');
+
+    // 後續只收到 meta.queue patch（沒有 append/updateLast）。
+    f.emit({
+      type: 'transcriptPatch',
+      paneId: f.paneId,
+      revision: 1,
+      meta: { queue: [{ id: 1, text: '稍後執行的指令', attachments: [] }] },
+    });
+    assert.equal(f.messages().querySelector('.turn.user.pending'), null, '進入佇列後應清除舊的傳送中泡泡');
+    assert.equal(f.document.querySelectorAll('.queue-item').length, 1);
   } finally { await f.window.happyDOM.close(); }
 });

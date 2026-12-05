@@ -117,3 +117,68 @@ test('檔名後綴相符時仍要核對 Codex session ID', async (t) => {
   const result = await f.source.read(f.pane('wE:p2', 'session-a'));
   assert.equal(result.source, 'terminal');
 });
+
+test('TranscriptSource.readDelta 僅增量讀取追加區段，並正確緩衝不完整的最後一行', async (t) => {
+  const f = await fixture(t, ['session-inc']);
+  const pane = f.pane('wE:p9', 'session-inc');
+  const file = f.files['session-inc'];
+
+  const initial = await f.source.readStreamSnapshot(pane);
+  assert.equal(initial.source, 'codex');
+  assert.equal(initial.messages.length, 1);
+  assert.equal(f.source.activeFile('wE:p9'), file);
+
+  // 未變更時應回傳 noop。
+  const noop = await f.source.readDelta(pane, initial);
+  assert.equal(noop.kind, 'noop');
+
+  // 先追加一行完整助理回覆 + 一段未寫完的 JSON。
+  const reply1 = JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'message', role: 'assistant', id: 'msg-1', content: [{ type: 'output_text', text: '第一段回覆' }] },
+  });
+  const reply2 = JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'message', role: 'assistant', id: 'msg-2', content: [{ type: 'output_text', text: '第二段回覆' }] },
+  });
+  const splitAt = Math.floor(reply2.length / 2);
+  await fs.appendFile(file, '\n' + reply1 + '\n' + reply2.slice(0, splitAt));
+
+  // 旁路 read()（如交接檢查點／模型切換／匯出）不應吞掉串流增量。
+  const sideRead = await f.source.read(pane);
+  assert.equal(sideRead.messages.length, 2);
+
+  const delta1 = await f.source.readDelta(pane, initial);
+  assert.equal(delta1.kind, 'patch');
+  if (delta1.kind === 'patch') {
+    assert.equal(delta1.append?.length, 1);
+    assert.equal(delta1.append?.[0].text, '第一段回覆');
+    assert.equal(delta1.updateLast, undefined);
+  }
+  const afterDelta1 = {
+    ...initial,
+    messages: [...initial.messages, ...(delta1.kind === 'patch' ? (delta1.append ?? []) : [])],
+  };
+
+  // 補完剩餘半行後，應合併為 updateLast，且保留第一段的穩定 id。
+  await fs.appendFile(file, reply2.slice(splitAt) + '\n');
+  const delta2 = await f.source.readDelta(pane, afterDelta1);
+  assert.equal(delta2.kind, 'patch');
+  if (delta2.kind === 'patch') {
+    assert.equal(delta2.append, undefined);
+    assert.equal(delta2.updateLast?.id, delta1.kind === 'patch' ? delta1.append?.[0].id : undefined);
+    assert.equal(delta2.updateLast?.text, '第一段回覆\n\n第二段回覆');
+  }
+
+  // 檔案截斷時應回傳 reset。
+  await fs.writeFile(file, [
+    { type: 'session_meta', payload: { id: 'session-inc', cwd: '/same-checkout' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '重置後' }] } },
+  ].map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  const reset = await f.source.readDelta(pane, afterDelta1);
+  assert.equal(reset.kind, 'reset');
+  if (reset.kind === 'reset') {
+    assert.equal(reset.transcript.messages.length, 1);
+    assert.equal(reset.transcript.messages[0].text, '重置後');
+  }
+});
