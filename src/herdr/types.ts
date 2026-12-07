@@ -62,6 +62,8 @@ export interface PaneInfo {
   agent_session?: AgentSession;
   terminal_title?: string;
   terminal_title_stripped?: string;
+  /** 終端機建立時間（Unix 毫秒），新 session 沒有 hook 紀錄時用來比對 rollout。 */
+  created_ms?: number;
 }
 
 export interface Snapshot {

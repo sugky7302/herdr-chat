@@ -313,7 +313,7 @@ export class HerdrRuntime {
       const pane: PaneInfo = {
         pane_id: paneId, terminal_id: terminal.address, core_id: core, instance_id: terminalInstance(terminal),
         workspace_id: tab.workspace_id, tab_id: tabId, focused: false, cwd: terminal.cwd, foreground_cwd: terminal.foreground?.cwd,
-        agent, agent_session: session, agent_status: runtimeStatus(terminal.status?.state),
+        agent, agent_session: session, agent_status: runtimeStatus(terminal.status?.state), created_ms: terminal.created_ms,
         shell: !agent && !terminal.status && isShellProgram(terminal.foreground?.name),
         name: terminal.name || placement?.display.name, label: placement?.display.name || terminal.labels['herdr-chat.name'],
         title: terminal.status?.title || terminal.title,

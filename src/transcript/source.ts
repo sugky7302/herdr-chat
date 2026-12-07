@@ -50,6 +50,8 @@ interface TranscriptTerminal {
  */
 export class TranscriptSource {
   private readonly tailer = new TranscriptTailer();
+  /** 已綁定到某個 pane 的原生檔案，避免兩個同目錄的 pane 共用同一份對話。 */
+  private readonly boundFiles = new Map<string, string>();
   private readonly readCache = new Map<string, ReadCacheEntry>();
   private readonly terminalCache = new Map<string, string>();
   private readonly claudeStatusKey = new Map<string, string>();
@@ -277,13 +279,31 @@ export class TranscriptSource {
   private async findCodexFile(pane: PaneInfo): Promise<string | null> {
     const session = pane.agent_session;
     if (session?.kind === 'path') return session.value;
-    // 同一個工作目錄可以有多個 agent；缺少身分時，只能讀取這個 pane 的終端機。
-    if (session?.kind !== 'id' || !session.value) return null;
-    if (session.transcript_path && await exists(session.transcript_path)) return session.transcript_path;
     const files = await recentCodexFiles();
+    if (session?.kind === 'id' && session.value) {
+      if (session.transcript_path && await exists(session.transcript_path)) return session.transcript_path;
+      for (const file of files) {
+        if (!path.basename(file).endsWith(`-${session.value}.jsonl`)) continue;
+        if (await codexSessionId(file) === session.value) return file;
+      }
+      return null;
+    }
+    // 沒有 SessionStart 紀錄時（例如剛開的新 session），用工作目錄與建立時間比對
+    // 最近的 rollout，才不會退回終端機畫面。oldestFirst 由新到舊掃描，取第一個符合的。
+    const cwds = [pane.cwd, pane.foreground_cwd].filter((cwd): cwd is string => Boolean(cwd));
+    // 沒有建立時間就無法判斷哪一份 rollout 屬於這個 pane，寧可顯示終端機也不要猜錯。
+    const created = pane.created_ms;
+    if (!cwds.length || !created) return null;
+    const taken = new Set([...this.boundFiles].filter(([paneId]) => paneId !== pane.pane_id).map(([, file]) => file));
     for (const file of files) {
-      if (!path.basename(file).endsWith(`-${session.value}.jsonl`)) continue;
-      if (await codexSessionId(file) === session.value) return file;
+      if (taken.has(file)) continue;
+      const meta = await codexSessionMeta(file);
+      if (!meta) continue;
+      if (!cwds.some((cwd) => samePath(cwd, meta.cwd))) continue;
+      // rollout 必須在這個 pane 建立之後才寫入（容許 10 秒時鐘誤差）。
+      if (meta.mtimeMs + 10_000 < created) continue;
+      this.boundFiles.set(pane.pane_id, file);
+      return file;
     }
     return null;
   }
@@ -338,6 +358,32 @@ async function exists(file: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** 路徑比較：忽略結尾斜線與大小寫（macOS 預設不分大小寫）。 */
+function samePath(a: string, b: string): boolean {
+  const normalize = (value: string) => path.resolve(value).replace(/[/\\]+$/, '');
+  return normalize(a) === normalize(b);
+}
+
+/** 讀取 Codex rollout 的 session_meta：id、cwd 與檔案修改時間。 */
+async function codexSessionMeta(file: string): Promise<{ id: string; cwd: string; mtimeMs: number } | undefined> {
+  const stat = await fs.stat(file).catch(() => null);
+  if (!stat) return undefined;
+  const handle = await fs.open(file, 'r').catch(() => undefined);
+  if (!handle) return undefined;
+  try {
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(64 * 1024), 0, 64 * 1024, 0);
+    const header = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8').split('\n', 1)[0]);
+    if (header?.type === 'session_meta' && typeof header.payload?.id === 'string' && typeof header.payload?.cwd === 'string') {
+      return { id: header.payload.id, cwd: header.payload.cwd, mtimeMs: stat.mtimeMs };
+    }
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close();
+  }
+  return undefined;
 }
 
 async function codexSessionId(file: string): Promise<string | undefined> {

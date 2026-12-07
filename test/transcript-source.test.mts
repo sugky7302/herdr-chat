@@ -182,3 +182,23 @@ test('TranscriptSource.readDelta 僅增量讀取追加區段，並正確緩衝�
     assert.equal(reset.transcript.messages[0].text, '重置後');
   }
 });
+
+test('Codex 沒有 SessionStart 紀錄但有建立時間時，用工作目錄與時間比對最近的 rollout', async (t) => {
+  const f = await fixture(t, ['session-new']);
+  const file = f.files['session-new'];
+  const created = (await fs.stat(file)).mtimeMs - 1000;
+  const pane = { ...f.pane('wE:p2'), created_ms: created };
+  const result = await f.source.read(pane);
+  assert.equal(result.source, 'codex');
+  assert.equal(result.messages[0].text, 'native:session-new');
+});
+
+test('兩個同目錄的新 Codex pane 不會共用同一份 rollout', async (t) => {
+  const f = await fixture(t, ['session-a', 'session-b']);
+  const created = (await fs.stat(f.files['session-b'])).mtimeMs - 60_000;
+  const first = await f.source.read({ ...f.pane('wE:p2'), created_ms: created });
+  const second = await f.source.read({ ...f.pane('wE:p9'), created_ms: created });
+  assert.equal(first.source, 'codex');
+  assert.equal(second.source, 'codex');
+  assert.notEqual(first.messages[0].text, second.messages[0].text);
+});
