@@ -513,14 +513,12 @@ export class ChatView {
         return;
       }
       // 在 VS Code 檔案總管 Cmd/Ctrl+C 複製檔案後直接貼上：不需要拖曳或 Shift。
-      const types = Array.from(data.types ?? []);
-      const fileTypes = types.some((type) => type.toLowerCase().includes('uri-list')
-        || type === 'resourceurls' || type.toLowerCase() === 'codefiles' || type.toLowerCase() === 'codeeditors');
-      if (!fileTypes) return;
+      // webview 不一定看得到 CodeFiles 等自訂格式，所以連純文字路徑也一併嘗試。
       const uris = extractDroppedUris(data);
       if (!uris.length) return;
       event.preventDefault();
       this.host.send({ type: 'dropUris', paneId, uris });
+      this.flash(t("Files attached: {0}", uris.length));
     };
 
     const submit = () => {
@@ -1000,7 +998,13 @@ export class ChatView {
         return;
       }
       const files = Array.from(data.files ?? []);
-      if (files.length) void this.uploadFiles(paneId, files);
+      if (files.length) {
+        void this.uploadFiles(paneId, files);
+        return;
+      }
+      // 沒有可用資料時把拖放類型顯示出來，方便判斷是 VS Code 還是解析問題。
+      const types = Array.from(data.types ?? []).join(', ') || t("none");
+      this.flash(t("Nothing to attach. Drop data: {0}", types));
     });
   }
 
