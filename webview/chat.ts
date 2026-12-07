@@ -72,6 +72,9 @@ export class ChatView {
   private resyncRequestedPane: string | null = null;
   /** 輸入框歷史回顧：index 為 null 表示正在編輯新訊息。 */
   private historyIndex: number | null = null;
+  /** 上次重建时的訊息快照與簽章，用來跳過無變化的重繪。 */
+  private renderSignature = '';
+  private renderedMessages: { id: string; text: string }[] = [];
   private historyDraft = '';
   private input: HTMLTextAreaElement | null = null;
   private composingElement: HTMLTextAreaElement | null = null;
@@ -109,6 +112,8 @@ export class ChatView {
     this.input = null;
     this.composingElement = null;
     this.composerParts = null;
+    this.renderSignature = '';
+    this.renderedMessages = [];
     this.messages = this.host.h('div', { class: 'messages', role: 'log', 'aria-live': 'polite' });
     this.messages.addEventListener('scroll', () => this.onMessagesScroll());
     this.scrollButton = this.host.h(
@@ -222,7 +227,35 @@ export class ChatView {
     }
     const agent = this.host.agent(this.paneId!);
     const working = agent?.status === 'working' || agent?.status === 'blocked';
-    const nodes = this.renderTurns(transcript.messages, agent, working);
+    const messages = transcript.messages;
+    // 內容沒變就不重建；串流只更新最後一則時原地換掉那一段，
+    // 避免整段 markdown 重新高亮造成閃爍。
+    const signature = JSON.stringify([
+      working,
+      messages.map((message) => [message.id, message.text, message.tool ?? '', message.toolResult ?? '', message.diff?.hunks ?? '']),
+      transcript.dialog ?? [],
+      transcript.dialogTitle ?? '',
+      transcript.dialogQuestion ?? '',
+    ]);
+    if (signature === this.renderSignature) {
+      this.syncScrollButton();
+      return;
+    }
+    const previous = this.renderedMessages;
+    const onlyLastChanged = previous
+      && previous.length === messages.length
+      && messages.length > 0
+      && previous.slice(0, -1).every((message, index) => message.id === messages[index].id && message.text === messages[index].text)
+      && messages[messages.length - 1].role === 'assistant'
+      && this.patchAssistantNode(messages[messages.length - 1]);
+    this.renderSignature = signature;
+    this.renderedMessages = messages.map((message) => ({ id: message.id, text: message.text }));
+    if (onlyLastChanged) {
+      if (this.atBottom) this.messages.scrollTop = this.messages.scrollHeight;
+      this.syncScrollButton();
+      return;
+    }
+    const nodes = this.renderTurns(messages, agent, working);
     if (working) nodes.push(h('div', { class: 'thinking' }, h('span', { class: 'spinner' }), t("Working…")));
     this.messages.replaceChildren(...nodes);
     // 原本就在底端（或第一次載入）才自動跟隨，使用者往上捲時不打斷閱讀。
@@ -332,10 +365,20 @@ export class ChatView {
     return turn;
   }
 
+  /** 原地更新最後一則回覆；找不到對應節點時回傳 false 交給完整重建。 */
+  private patchAssistantNode(message: ChatMessage): boolean {
+    if (!message.id) return false;
+    const selector = `[data-message-id="${String(message.id).replace(/["\\]/g, '\\$&')}"]`;
+    const node = this.messages?.querySelector<HTMLElement>(selector);
+    if (!node) return false;
+    node.innerHTML = renderMarkdown(message.text);
+    return true;
+  }
+
   private renderAssistantMessage(message: ChatMessage, agent: AgentView | undefined): HTMLElement {
     const { h } = this.host;
     const name = agent?.label || agent?.name || agent?.kind || 'agent';
-    const body = h('div', { class: 'markdown' });
+    const body = h('div', { class: 'markdown', 'data-message-id': message.id });
     body.innerHTML = renderMarkdown(message.text);
     return h('div', { class: 'turn assistant', 'aria-label': t("Reply from {0}", name) },
       h('div', { class: 'content' }, body),
