@@ -87,6 +87,7 @@ export class ChatView {
 
   constructor(private readonly host: ChatHost) {
     this.installDrop();
+    this.installPasteProbe();
   }
 
   /** 建立對話頁的主體。工具列由呼叫端負責。 */
@@ -926,6 +927,17 @@ export class ChatView {
    * 注意：dragover 必須無條件 preventDefault，否則瀏覽器不會觸發 drop；
    * 也不能只用 dataTransfer.types 判斷——拖曳過程中 types 可能還沒公開。
    */
+  /** 診斷用：確認 webview 是否收到 paste 事件，以及剪貼簿可見的格式。 */
+  private installPasteProbe(): void {
+    document.addEventListener('paste', (event) => {
+      const data = (event as ClipboardEvent).clipboardData;
+      const types = data ? Array.from(data.types).join(', ') || '(empty)' : '(no clipboardData)';
+      const text = data?.getData('text/plain')?.slice(0, 120) ?? '';
+      const uris = data ? extractDroppedUris(data) : [];
+      if (uris.length || text) this.flash(`paste: ${types}${text ? ` · text=${text}` : ''}`);
+    }, true);
+  }
+
   private installDrop(): void {
     const { h } = this.host;
     const overlay = h(
@@ -934,6 +946,7 @@ export class ChatView {
       h('div', { class: 'drop-plus' }, '+'),
       h('div', {}, t("Drop to attach files")),
       h('div', { class: 'drop-sub' }, t("From the VS Code Explorer, copy the file and paste it in the message box")),
+      h('div', { class: 'drop-diagnostic' }),
     );
     document.body.append(overlay);
     let depth = 0;
@@ -950,6 +963,10 @@ export class ChatView {
       window.clearTimeout(watchdog);
       watchdog = window.setTimeout(reset, 2000);
     };
+    const diagnostic = (text: string) => {
+      const el = overlay.querySelector<HTMLElement>('.drop-diagnostic');
+      if (el) el.textContent = text;
+    };
     const active = () => this.paneId !== null && Boolean(this.messages?.isConnected);
     const looksLikeFiles = (event: DragEvent) => {
       const types = Array.from(event.dataTransfer?.types ?? []);
@@ -962,6 +979,8 @@ export class ChatView {
     window.addEventListener('dragenter', (event) => {
       if (!active()) return;
       event.preventDefault();
+      const types = Array.from(event.dataTransfer?.types ?? []);
+      diagnostic(`types: ${types.join(', ') || '(empty)'}`);
       if (!looksLikeFiles(event)) return;
       depth++;
       document.body.classList.add('dragging');
@@ -992,6 +1011,7 @@ export class ChatView {
       const paneId = this.paneId!;
       const data = event.dataTransfer;
       if (!data) return;
+      diagnostic(`drop: ${Array.from(data.types ?? []).join(', ') || '(empty)'}`);
       const uris = extractDroppedUris(data);
       if (uris.length) {
         this.host.send({ type: 'dropUris', paneId, uris });

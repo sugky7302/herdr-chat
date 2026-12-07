@@ -853,6 +853,7 @@ a { color: var(--vscode-textLink-foreground); }
 body.dragging .drop-overlay { display: flex; }
 .drop-plus { font-size: 36px; line-height: 1; font-weight: 300; color: var(--vscode-focusBorder); }
 .drop-sub { font-size: 0.85em; color: var(--vscode-descriptionForeground); }
+.drop-diagnostic { margin-top: 6px; font-size: 0.75em; font-family: var(--vscode-editor-font-family); color: var(--vscode-descriptionForeground); max-width: 90%; overflow-wrap: anywhere; }
 .toast {
   position: fixed;
   left: 50%;
