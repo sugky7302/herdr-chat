@@ -1275,3 +1275,22 @@ test('分頁內的 agent 清單顯示短位址', async () => {
     assert.equal(row.querySelector('.task-agent-id')!.textContent, 't1y');
   } finally { await f.window.happyDOM.close(); }
 });
+
+test('agent 結束工作後移除底部的「工作中」提示', async () => {
+  const f = fixture();
+  try {
+    f.state.tabs[0].agents[0].status = 'working';
+    f.emit({ type: 'state', state: structuredClone(f.state) });
+    f.transcript.messages = [{ id: 'a1', role: 'assistant', text: '開始' }];
+    f.updateTranscript();
+    assert.ok(f.document.querySelector('.thinking'), '工作中顯示提示');
+
+    // 收尾：狀態轉 idle，最後一則回覆補上完整內容。
+    f.state.tabs[0].agents[0].status = 'idle';
+    f.emit({ type: 'state', state: structuredClone(f.state) });
+    f.transcript.messages = [{ id: 'a1', role: 'assistant', text: '開始\n完成' }];
+    f.updateTranscript();
+    assert.equal(f.document.querySelector('.thinking'), null, '結束後移除「工作中」');
+    assert.match(f.document.querySelector('.messages')!.textContent!, /完成/);
+  } finally { await f.window.happyDOM.close(); }
+});

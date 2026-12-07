@@ -75,6 +75,8 @@ export class ChatView {
   /** 上次重建时的訊息快照與簽章，用來跳過無變化的重繪。 */
   private renderSignature = '';
   private renderedMessages: { id: string; text: string }[] = [];
+  /** 上次重建時 agent 是否在工作中；狀態改變時一定要完整重建（移除「工作中」提示）。 */
+  private renderedWorking = false;
   private historyDraft = '';
   private input: HTMLTextAreaElement | null = null;
   private composingElement: HTMLTextAreaElement | null = null;
@@ -114,6 +116,7 @@ export class ChatView {
     this.composerParts = null;
     this.renderSignature = '';
     this.renderedMessages = [];
+    this.renderedWorking = false;
     this.messages = this.host.h('div', { class: 'messages', role: 'log', 'aria-live': 'polite' });
     this.messages.addEventListener('scroll', () => this.onMessagesScroll());
     this.scrollButton = this.host.h(
@@ -243,12 +246,14 @@ export class ChatView {
     }
     const previous = this.renderedMessages;
     const onlyLastChanged = previous
+      && this.renderedWorking === working
       && previous.length === messages.length
       && messages.length > 0
       && previous.slice(0, -1).every((message, index) => message.id === messages[index].id && message.text === messages[index].text)
       && messages[messages.length - 1].role === 'assistant'
       && this.patchAssistantNode(messages[messages.length - 1]);
     this.renderSignature = signature;
+    this.renderedWorking = working;
     this.renderedMessages = messages.map((message) => ({ id: message.id, text: message.text }));
     if (onlyLastChanged) {
       if (this.atBottom) this.messages.scrollTop = this.messages.scrollHeight;
