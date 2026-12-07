@@ -927,13 +927,14 @@ export class ChatView {
     );
     document.body.append(overlay);
     let depth = 0;
-    const active = () => this.paneId !== null && document.querySelector('main.pane') !== null;
+    const active = () => this.paneId !== null && Boolean(this.messages?.isConnected);
     const looksLikeFiles = (event: DragEvent) => {
       const types = Array.from(event.dataTransfer?.types ?? []);
       // 沒有 types 時也視為可能是檔案（部分環境直到 drop 才公開）。
       return types.length === 0 || types.some((type) =>
         type === 'Files' || type.toLowerCase().includes('uri-list') || type === 'resourceurls'
-        || type === 'codefiles' || type === 'codeeditors' || type === 'text/plain');
+        || type.toLowerCase() === 'codefiles' || type.toLowerCase() === 'codeeditors'
+        || type === 'text/plain');
     };
     window.addEventListener('dragenter', (event) => {
       if (!active()) return;
@@ -960,41 +961,9 @@ export class ChatView {
       const paneId = this.paneId!;
       const data = event.dataTransfer;
       if (!data) return;
-
-      const uris: string[] = [];
-      // 依序嘗試 VS Code 檔案總管（Shift 拖曳）與作業系統檔案管理員提供的格式。
-      const uriList = data.getData('application/vnd.code.uri-list') || data.getData('text/uri-list');
-      if (uriList) {
-        uris.push(...uriList.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('#')));
-      }
-      const resources = data.getData('resourceurls');
-      if (resources) {
-        try {
-          const parsed = JSON.parse(resources);
-          if (Array.isArray(parsed)) uris.push(...parsed.filter((item): item is string => typeof item === 'string'));
-        } catch { /* 忽略格式錯誤 */ }
-      }
-      const editors = data.getData('CodeEditors') || data.getData('codeeditors');
-      if (editors) {
-        try {
-          const parsed = JSON.parse(editors);
-          if (Array.isArray(parsed)) {
-            for (const item of parsed) {
-              if (typeof item === 'string') uris.push(item);
-              else if (item && typeof item === 'object' && typeof item.resource === 'string') uris.push(item.resource);
-              else if (item && typeof item === 'object' && typeof item.external === 'string') uris.push(item.external);
-            }
-          }
-        } catch { /* 忽略格式錯誤 */ }
-      }
-      if (!uris.length) {
-        const plain = data.getData('text/plain').trim();
-        if (plain && plain.split(/\r?\n/).every((line) => /^(file:|\/|~\/|[A-Za-z]:[\\/])/.test(line.trim()))) {
-          uris.push(...plain.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
-        }
-      }
+      const uris = extractDroppedUris(data);
       if (uris.length) {
-        this.host.send({ type: 'dropUris', paneId, uris: [...new Set(uris)] });
+        this.host.send({ type: 'dropUris', paneId, uris });
         return;
       }
       const files = Array.from(data.files ?? []);
@@ -1742,4 +1711,62 @@ function resetText(resetsAt: number | undefined): string {
   const time = date.toLocaleTimeString(getIntlLocale(), { hour: '2-digit', minute: '2-digit' });
   const day = sameDay ? '' : `${date.toLocaleDateString(getIntlLocale(), { month: 'numeric', day: 'numeric' })} `;
   return t(', resets {0}', `${day}${time}`);
+}
+
+/** 看起來像檔案位置的字串（URI 或絕對路徑）。 */
+function looksLikePath(value: string): boolean {
+  const text = value.trim();
+  if (!text) return false;
+  return /^(file:|vscode-remote:|untitled:|\/|~\/|[A-Za-z]:[\\/]|\\\\)/.test(text);
+}
+
+/**
+ * 從拖放資料取出檔案位置。瀏覽器與 VS Code 對同一件事有多種格式：
+ * - `text/uri-list`、`application/vnd.code.uri-list`：換行分隔的 URI。
+ * - `resourceurls`：JSON 字串陣列或 \0 分隔。
+ * - `CodeFiles`：VS Code 檔案總管的 \0 分隔 fs 路徑。
+ * - `CodeEditors`：JSON 陣列，元素含 resource／external。
+ * - `text/plain`：純文字路徑。
+ * 逐一嘗試，回傳去除重複後的清單。
+ */
+export function extractDroppedUris(data: DataTransfer): string[] {
+  const found: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    for (const piece of value.split(/\r?\n|\0/)) {
+      const text = piece.trim();
+      if (looksLikePath(text)) found.push(text);
+    }
+  };
+
+  const types = Array.from(data.types ?? []);
+  const toTry = [...new Set([...types, 'text/uri-list', 'application/vnd.code.uri-list', 'resourceurls', 'CodeFiles', 'CodeEditors'])];
+  for (const type of toTry) {
+    let raw = '';
+    try {
+      raw = data.getData(type);
+    } catch {
+      continue;
+    }
+    if (!raw) continue;
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of items) {
+          if (typeof item === 'string') push(item);
+          else if (item && typeof item === 'object') {
+            push(item.resource);
+            push(item.external);
+            push(item.fsPath);
+            push(item.path);
+          }
+        }
+        continue;
+      } catch { /* 不是 JSON，往下當純文字處理 */ }
+    }
+    push(raw);
+  }
+  return [...new Set(found)];
 }

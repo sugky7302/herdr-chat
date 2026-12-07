@@ -33,7 +33,7 @@ const bundle = await build({
   }],
 });
 
-function fixture(language = 'zh-TW', browserLanguage = 'en-US', editorPane?: string, paneIdOverride?: string) {
+function fixture(language = 'zh-TW', browserLanguage = 'en-US', editorPane?: string, paneIdOverride?: string, savedPages: Record<string, string> = {}) {
   const window = new Window({ url: 'http://localhost', settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } });
   const document = window.document;
   document.documentElement.lang = language;
@@ -65,7 +65,7 @@ function fixture(language = 'zh-TW', browserLanguage = 'en-US', editorPane?: str
     ] }],
   };
   const transcript: any = { paneId, source: 'claude', messages: [{ role: 'assistant', text: '工作進行中。' }], usage: { contextTokens: 1 } };
-  (window as any).acquireVsCodeApi = () => ({ getState: () => ({ route: { view: 'pane', paneId }, drafts: {} }), setState() {}, postMessage(message: any) { sent.push(message); } });
+  (window as any).acquireVsCodeApi = () => ({ getState: () => ({ route: { view: 'pane', paneId }, drafts: {}, taskUi: { pages: savedPages, selectedPanes: {} } }), setState() {}, postMessage(message: any) { sent.push(message); } });
   const emit = (data: unknown) => window.dispatchEvent(new window.MessageEvent('message', { data }));
   window.eval(bundle.outputFiles[0].text);
   emit({ type: 'state', state: structuredClone(state) });
@@ -1097,5 +1097,35 @@ test('訊息區離開底端時顯示回到最底端按鈕；工作時圖示換�
     button.click();
     assert.equal((messages as any).__scrollTop, 1000, '點擊後捲到最底端');
     assert.equal(button.hidden, true, '回到最底端後隱藏');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('開啟指定 agent 的對話時一律顯示對話頁，不受先前儲存的協作頁影響', async () => {
+  const f = fixture('zh-TW', 'en-US', undefined, undefined, { 'wE:t1': 'collaboration' });
+  try {
+    assert.ok(f.document.querySelector('.messages'), '顯示對話訊息區');
+    assert.ok(f.input(), '顯示輸入框');
+    assert.equal(f.document.querySelector('main.task')!.getAttribute('data-page'), 'chat');
+    assert.equal(f.sent.filter((message) => message.type === 'openPane').at(-1).paneId, f.paneId);
+    assert.doesNotMatch(f.document.querySelector('.task-content')!.textContent ?? '', /啟用規劃者後/);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('拖放解析 VS Code 檔案總管的 CodeFiles（\0 分隔）與 resourceurls', async () => {
+  const f = fixture();
+  try {
+    const drop = (payload: Record<string, string>) => {
+      const event = new f.window.Event('drop', { bubbles: true, cancelable: true }) as any;
+      event.dataTransfer = {
+        types: Object.keys(payload), files: [],
+        getData: (type: string) => payload[type] ?? '',
+      };
+      f.window.dispatchEvent(event);
+      return [...(f.sent.filter((message) => message.type === 'dropUris').at(-1)?.uris ?? [])];
+    };
+    assert.deepEqual(drop({ CodeFiles: '\0/tmp/a.ts\0/tmp/b.ts' }), ['/tmp/a.ts', '/tmp/b.ts']);
+    assert.deepEqual(drop({ resourceurls: JSON.stringify(['file:///tmp/c.ts']) }), ['file:///tmp/c.ts']);
+    assert.deepEqual(drop({ 'text/uri-list': 'file:///tmp/d.ts' }), ['file:///tmp/d.ts']);
+    assert.deepEqual(drop({ CodeEditors: JSON.stringify([{ resource: 'file:///tmp/e.ts' }]) }), ['file:///tmp/e.ts']);
   } finally { await f.window.happyDOM.close(); }
 });

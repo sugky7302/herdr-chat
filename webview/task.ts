@@ -172,6 +172,9 @@ export class TaskView {
 
   mount(tab: TabView, paneId?: string): HTMLElement {
     const { h } = this.host;
+    // 直接開啟某個 agent 的對話時一律回到「對話」頁：否則上一個分頁留下的協作/記憶頁
+    // 會讓對話頁不送出 openPane，看起來就像「agent 沒有讀取對話」。
+    if (paneId) this.ui.pages[tab.tabId] = 'chat';
     this.heading = h('div', { class: 'task-heading' });
     this.handoffSlot = h('div', { class: 'task-handoff-slot' });
     this.memorySlot = h('div', { class: 'task-memory-slot' });
