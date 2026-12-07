@@ -934,7 +934,7 @@ export class ChatView {
       const types = data ? Array.from(data.types).join(', ') || '(empty)' : '(no clipboardData)';
       const text = data?.getData('text/plain')?.slice(0, 120) ?? '';
       const uris = data ? extractDroppedUris(data) : [];
-      if (uris.length || text) this.flash(`paste: ${types}${text ? ` · text=${text}` : ''}`);
+      this.flash(`paste: ${types}${text ? ` · text=${text}` : ''}${uris.length ? ` · uris=${uris.length}` : ''}`);
     }, true);
   }
 
@@ -949,10 +949,8 @@ export class ChatView {
       h('div', { class: 'drop-diagnostic' }),
     );
     document.body.append(overlay);
-    let depth = 0;
     let watchdog: number | undefined;
     const reset = () => {
-      depth = 0;
       window.clearTimeout(watchdog);
       watchdog = undefined;
       document.body.classList.remove('dragging');
@@ -982,7 +980,6 @@ export class ChatView {
       const types = Array.from(event.dataTransfer?.types ?? []);
       diagnostic(`types: ${types.join(', ') || '(empty)'}`);
       if (!looksLikeFiles(event)) return;
-      depth++;
       document.body.classList.add('dragging');
       arm();
     });
@@ -994,12 +991,8 @@ export class ChatView {
       if (document.body.classList.contains('dragging')) arm();
     });
     window.addEventListener('dragleave', (event) => {
-      if (!event.relatedTarget) {
-        reset();
-        return;
-      }
-      depth = Math.max(0, depth - 1);
-      if (!depth) reset();
+      // 只有真的離開視窗（relatedTarget 為 null）才收起；子元素間移動由 watchdog 續命。
+      if (!event.relatedTarget) reset();
     });
     window.addEventListener('dragend', reset);
     window.addEventListener('blur', reset);
