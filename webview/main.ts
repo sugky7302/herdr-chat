@@ -44,6 +44,8 @@ let creatingWorktree = false;
 let spaceScrollTop = 0;
 const collapsedSpaces = new Set<string>(saved.collapsedSpaces ?? []);
 const drafts: Record<string, Draft> = saved.drafts ?? {};
+/** 每個 pane 送出過的訊息，供輸入框按 ↑ 叫回。 */
+const inputHistory: Record<string, string[]> = saved.inputHistory ?? {};
 const taskUi: TaskUiState = {
   pages: saved.taskUi?.pages ?? {},
   selectedPanes: saved.taskUi?.selectedPanes ?? {},
@@ -59,7 +61,7 @@ function send(message: FromWebview): void {
 }
 
 function persist(): void {
-  vscode.setState({ route, drafts, taskUi, collapsedSpaces: [...collapsedSpaces] });
+  vscode.setState({ route, drafts, taskUi, inputHistory, collapsedSpaces: [...collapsedSpaces] });
 }
 
 function go(next: Route): void {
@@ -699,6 +701,7 @@ const terminalMirror = new TerminalMirror(send);
 const chat: ChatView = new ChatView({
   send,
   persist,
+  history: inputHistory,
   persistDraft: (paneId) => {
     persist();
     send({ type: 'conversationDraft', paneId, draft: drafts[paneId] });

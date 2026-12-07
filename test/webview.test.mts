@@ -1167,3 +1167,39 @@ test('拖曳被 VS Code 取消時，覆蓋層會在逾時後自動收起', async
     assert.equal(f.document.body.classList.contains('dragging'), false);
   } finally { await f.window.happyDOM.close(); }
 });
+
+test('輸入框按 ↑ 叫回上一則送出的訊息，↓ 回到原本草稿', async () => {
+  const f = fixture();
+  try {
+    const input = f.input();
+    input.value = '第一則'; input.dispatchEvent(new f.window.Event('input'));
+    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise((resolve) => f.window.setTimeout(resolve, 0));
+
+    input.value = '打了但還沒送'; input.dispatchEvent(new f.window.Event('input'));
+    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+    assert.equal(f.input().value, '第一則', '↑ 叫回上一則訊息');
+
+    f.input().dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    assert.equal(f.input().value, '打了但還沒送', '↓ 回到未送出的草稿');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('多行編輯時 ↑ 不搶游標，除非游標在開頭', async () => {
+  const f = fixture();
+  try {
+    const input = f.input();
+    input.value = '第一則'; input.dispatchEvent(new f.window.Event('input'));
+    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise((resolve) => f.window.setTimeout(resolve, 0));
+
+    input.value = '第一行\n第二行'; input.dispatchEvent(new f.window.Event('input'));
+    input.setSelectionRange(4, 4);
+    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+    assert.equal(f.input().value, '第一行\n第二行', '游標在中間時不叫回歷史');
+
+    input.setSelectionRange(0, 0);
+    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+    assert.equal(f.input().value, '第一則');
+  } finally { await f.window.happyDOM.close(); }
+});

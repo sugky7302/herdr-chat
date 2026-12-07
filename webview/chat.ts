@@ -17,6 +17,8 @@ export interface ChatHost {
   agent(paneId: string): AgentView | undefined;
   preset(agent: AgentView | undefined): PresetView | undefined;
   drafts: Record<string, Draft>;
+  /** 每個 pane 送出過的訊息，供輸入框按 ↑ 叫回。 */
+  history: Record<string, string[]>;
   terminalMirror: TerminalMirror;
   saveMemory?(paneId: string, message: ChatMessage, messageIndex: number, selectedText?: string): void;
   readOnly?(paneId: string): string | undefined;
@@ -68,6 +70,9 @@ export class ChatView {
   private slotKeys = { dialog: '', chips: '', toolbar: '' };
   private lastRevision = -1;
   private resyncRequestedPane: string | null = null;
+  /** 輸入框歷史回顧：index 為 null 表示正在編輯新訊息。 */
+  private historyIndex: number | null = null;
+  private historyDraft = '';
   private input: HTMLTextAreaElement | null = null;
   private composingElement: HTMLTextAreaElement | null = null;
   private composerParts: { dialog: HTMLElement; error: HTMLElement; chips: HTMLElement; toolbar: HTMLElement; form: HTMLFormElement } | null = null;
@@ -526,6 +531,7 @@ export class ChatView {
       if (this.composingElement === textarea) return;
       const text = draft.text.trim();
       if (!text && !draft.attachments?.length) return;
+      this.rememberHistory(paneId, text);
       this.sendPrompt(paneId, text, draft);
       textarea.focus();
     };
@@ -1686,6 +1692,63 @@ export class ChatView {
     this.renderCompletion();
   }
 
+  /** 送出後把訊息記進歷史（去重相鄰、上限 100 筆）。 */
+  private rememberHistory(paneId: string, text: string): void {
+    this.historyIndex = null;
+    this.historyDraft = '';
+    if (!text) return;
+    const list = (this.host.history[paneId] ??= []);
+    if (list[list.length - 1] === text) return;
+    list.push(text);
+    if (list.length > 100) list.splice(0, list.length - 100);
+    this.host.persist();
+  }
+
+  /**
+   * ↑／↓ 叫回上一個訊息。只有在游標位於開頭（↑）或結尾（↓）時才接管，
+   * 避免多行編輯時無法上下移動游標；叫回期間原本打的內容會先暫存。
+   */
+  private recallHistory(event: KeyboardEvent, textarea: HTMLTextAreaElement, paneId: string): boolean {
+    const list = this.host.history[paneId] ?? [];
+    if (!list.length) return false;
+    const atStart = textarea.selectionStart === 0 && textarea.selectionEnd === 0;
+    const atEnd = textarea.selectionStart === textarea.value.length && textarea.selectionEnd === textarea.value.length;
+    const singleLine = !textarea.value.includes('\n');
+    if (event.key === 'ArrowUp' && !(atStart || singleLine)) return false;
+    if (event.key === 'ArrowDown' && !(atEnd || singleLine)) return false;
+
+    event.preventDefault();
+    if (event.key === 'ArrowUp') {
+      const index = this.historyIndex === null ? list.length - 1 : Math.max(0, this.historyIndex - 1);
+      if (this.historyIndex === null) this.historyDraft = textarea.value;
+      this.historyIndex = index;
+      this.setComposerText(textarea, paneId, list[index]);
+    } else {
+      if (this.historyIndex === null) return true;
+      const next = this.historyIndex + 1;
+      if (next >= list.length) {
+        this.historyIndex = null;
+        this.setComposerText(textarea, paneId, this.historyDraft);
+      } else {
+        this.historyIndex = next;
+        this.setComposerText(textarea, paneId, list[next]);
+      }
+    }
+    return true;
+  }
+
+  /** 把歷史訊息放回輸入框（含草稿同步與高度重算）。 */
+  private setComposerText(textarea: HTMLTextAreaElement, paneId: string, text: string): void {
+    textarea.value = text;
+    const draft = this.draft(paneId);
+    draft.text = text;
+    this.host.persist();
+    textarea.style.height = 'auto';
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 240)}px`;
+    textarea.setSelectionRange(text.length, text.length);
+    this.updateCompletion(textarea, paneId);
+  }
+
   private onKeyDown(event: KeyboardEvent, textarea: HTMLTextAreaElement, paneId: string, submit: () => void): void {
     if (event.isComposing || event.keyCode === 229 || this.composingElement === textarea || this.host.readOnly?.(paneId)) return;
     const state = this.completion;
@@ -1707,6 +1770,9 @@ export class ChatView {
         this.closeCompletion();
         return;
       }
+    }
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      if (this.recallHistory(event, textarea, paneId)) return;
     }
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
