@@ -912,6 +912,7 @@ button.task-page-item:hover:not(:disabled) { background: var(--vscode-menu-selec
 button.task-page-item::before { content: ''; width: 1em; flex: none; text-align: center; }
 button.task-page-item[aria-checked="true"]::before { content: '✓'; }
 .task-agent-name { font-weight: 600; }
+.task-agent-id { margin-left: 6px; font-weight: 400; font-size: 0.85em; color: var(--vscode-descriptionForeground); font-family: var(--vscode-editor-font-family); }
 .task-title.toolbar { position: static; }
 .task-title h2 { white-space: normal; overflow-wrap: anywhere; }
 .task-planner { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 10px 8px; flex-wrap: wrap; }

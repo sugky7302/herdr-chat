@@ -1264,3 +1264,14 @@ test('輸入 $ 會向 host 要求 agent 清單，選取後插入短 pane 位址'
     assert.equal(f.input().value, 't1y ', '$ 被取代成短位址');
   } finally { await f.window.happyDOM.close(); }
 });
+
+test('分頁內的 agent 清單顯示短位址', async () => {
+  const f = fixture('zh-TW', 'en-US', undefined, 'core:abc123:terminal:t1y');
+  try {
+    f.emit({ type: 'navigate', view: 'history' });
+    f.document.querySelector<DOMButton>('.row')!.click();
+    const row = f.document.querySelector('.task-agent .task-agent-name')!;
+    assert.ok(row, '有 agent 列');
+    assert.equal(row.querySelector('.task-agent-id')!.textContent, 't1y');
+  } finally { await f.window.happyDOM.close(); }
+});
