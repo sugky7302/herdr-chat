@@ -866,6 +866,9 @@ export class ChatView {
   /**
    * 整個側邊欄都可以拖放檔案。拖曳時顯示覆蓋畫面，並把游標設成「複製」（+）。
    * 從 VS Code 檔案總管拖曳時，VS Code 要求按住 Shift 才會把檔案交給 webview。
+   *
+   * 注意：dragover 必須無條件 preventDefault，否則瀏覽器不會觸發 drop；
+   * 也不能只用 dataTransfer.types 判斷——拖曳過程中 types 可能還沒公開。
    */
   private installDrop(): void {
     const { h } = this.host;
@@ -879,18 +882,23 @@ export class ChatView {
     document.body.append(overlay);
     let depth = 0;
     const active = () => this.paneId !== null && document.querySelector('main.pane') !== null;
-    const hasFiles = (event: DragEvent) => {
+    const looksLikeFiles = (event: DragEvent) => {
       const types = Array.from(event.dataTransfer?.types ?? []);
-      return types.some((type) => type === 'Files' || type.includes('uri-list') || type === 'resourceurls' || type === 'codefiles');
+      // 沒有 types 時也視為可能是檔案（部分環境直到 drop 才公開）。
+      return types.length === 0 || types.some((type) =>
+        type === 'Files' || type.toLowerCase().includes('uri-list') || type === 'resourceurls'
+        || type === 'codefiles' || type === 'codeeditors' || type === 'text/plain');
     };
     window.addEventListener('dragenter', (event) => {
-      if (!active() || !hasFiles(event)) return;
+      if (!active()) return;
       event.preventDefault();
+      if (!looksLikeFiles(event)) return;
       depth++;
       document.body.classList.add('dragging');
     });
     window.addEventListener('dragover', (event) => {
-      if (!active() || !hasFiles(event)) return;
+      if (!active()) return;
+      // 必須無條件 preventDefault，否則 drop 不會觸發。
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
     });
@@ -906,22 +914,44 @@ export class ChatView {
       const paneId = this.paneId!;
       const data = event.dataTransfer;
       if (!data) return;
+
+      const uris: string[] = [];
+      // 依序嘗試 VS Code 檔案總管（Shift 拖曳）與作業系統檔案管理員提供的格式。
       const uriList = data.getData('application/vnd.code.uri-list') || data.getData('text/uri-list');
+      if (uriList) {
+        uris.push(...uriList.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('#')));
+      }
       const resources = data.getData('resourceurls');
-      let uris: string[] = [];
-      if (uriList) uris = uriList.split(/\r?\n/).filter((line) => line && !line.startsWith('#'));
-      else if (resources) {
+      if (resources) {
         try {
-          uris = JSON.parse(resources);
-        } catch {
-          uris = [];
+          const parsed = JSON.parse(resources);
+          if (Array.isArray(parsed)) uris.push(...parsed.filter((item): item is string => typeof item === 'string'));
+        } catch { /* 忽略格式錯誤 */ }
+      }
+      const editors = data.getData('CodeEditors') || data.getData('codeeditors');
+      if (editors) {
+        try {
+          const parsed = JSON.parse(editors);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              if (typeof item === 'string') uris.push(item);
+              else if (item && typeof item === 'object' && typeof item.resource === 'string') uris.push(item.resource);
+              else if (item && typeof item === 'object' && typeof item.external === 'string') uris.push(item.external);
+            }
+          }
+        } catch { /* 忽略格式錯誤 */ }
+      }
+      if (!uris.length) {
+        const plain = data.getData('text/plain').trim();
+        if (plain && plain.split(/\r?\n/).every((line) => /^(file:|\/|~\/|[A-Za-z]:[\\/])/.test(line.trim()))) {
+          uris.push(...plain.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
         }
       }
       if (uris.length) {
-        this.host.send({ type: 'dropUris', paneId, uris });
+        this.host.send({ type: 'dropUris', paneId, uris: [...new Set(uris)] });
         return;
       }
-      const files = Array.from(data.files);
+      const files = Array.from(data.files ?? []);
       if (files.length) void this.uploadFiles(paneId, files);
     });
   }

@@ -9,6 +9,7 @@ import type {
   TabView,
   ToWebview,
 } from '../src/shared';
+import { shortPaneId } from '../src/shared';
 import { ChatView, type Draft } from './chat';
 import { TaskView, type TaskUiState } from './task';
 import { SettingsView } from './settings';
@@ -448,14 +449,13 @@ function toolbar(title: string | HTMLElement, back: Route | null, ...actions: Ch
   );
 }
 
-/** 名稱後方保留完整 pane ID，方便指定其他 agent。 */
+/** 名稱後方保留 pane 位址，完整 ID 放在 title 方便指定其他 agent。 */
 function agentTitle(agent: AgentView): HTMLElement {
   return h(
     'span',
-    { class: 'agent-heading' },
+    { class: 'agent-heading', title: agent.paneId },
     h('span', { class: 'agent-name' }, agent.label || agent.name || agent.kind || t("Terminal")),
-    ' ',
-    h('span', { class: 'agent-id' }, agent.paneId),
+    h('span', { class: 'agent-id' }, shortPaneId(agent.paneId)),
   );
 }
 

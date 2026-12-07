@@ -1,4 +1,5 @@
 import type { AgentView, ChatMessage, FromWebview, ProjectState, TabView, ToWebview } from '../src/shared';
+import { shortPaneId } from '../src/shared';
 import type { AgentIdentity, CollaborationRequest, CollaborationTask, RequestStatus } from '../src/collaboration/types';
 import type { ChatHost, ChatView } from './chat';
 import { formatLocalized, getIntlLocale, t } from '../src/l10n.ts';
@@ -84,7 +85,6 @@ function identityName(agent: AgentIdentity): string {
 function paneName(agent: AgentView): string {
   return agent.label || agent.name || agent.kind || t("Terminal");
 }
-
 function timeLabel(at: string): string {
   const date = new Date(at);
   return Number.isNaN(date.getTime()) ? at : date.toLocaleString(getIntlLocale());
@@ -413,7 +413,7 @@ export class TaskView {
           return h('li', { class: 'row-wrap' },
             h('button', {
               class: 'row task-agent', 'data-agent-pane': agent.paneId,
-              title: `${paneName(agent)} · ${agent.paneId}`, onclick: () => this.host.openAgent(agent.paneId),
+              title: `${paneName(agent)} · ${shortPaneId(agent.paneId)}`, onclick: () => this.host.openAgent(agent.paneId),
             },
             h('span', { class: `status status-${agent.status}`, title: statusText, role: 'img', 'aria-label': statusText }),
             h('span', { class: 'row-text' },
@@ -507,7 +507,7 @@ export class TaskView {
   private choices(): { value: string; label: string }[] {
     const plannerId = this.task()?.planner.paneId;
     return [
-      ...(this.tab?.agents ?? []).filter((agent) => agent.kind && agent.status === 'idle' && agent.paneId !== plannerId).map((agent) => ({ value: `pane:${agent.paneId}`, label: t("Existing {0} · {1} (idle)", paneName(agent), agent.paneId) })),
+      ...(this.tab?.agents ?? []).filter((agent) => agent.kind && agent.status === 'idle' && agent.paneId !== plannerId).map((agent) => ({ value: `pane:${agent.paneId}`, label: t("Existing {0} · {1} (idle)", paneName(agent), shortPaneId(agent.paneId)) })),
       ...(this.host.state()?.presets ?? []).filter((preset) => preset.canAutomate === true && preset.enabled !== false).map((preset) => ({ value: `preset:${preset.id}`, label: t("New {0}", preset.label) })),
     ];
   }

@@ -263,3 +263,17 @@ export type FromWebview =
   | { type: 'openSettings' }
   | { type: 'exportConversation'; paneId: string }
   | { type: 'openFile'; paneId: string; path: string; line?: number };
+
+/**
+ * pane ID 可能是 `core:<hash>:terminal:t1y`。UI 只顯示短地址（t1y），完整 ID 留在 title。
+ * 不是這種格式時原樣回傳。
+ */
+export function shortPaneId(paneId: string): string {
+  const match = /(?:^|:)terminal:([^:]+)$/.exec(paneId);
+  if (!match) return paneId;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}

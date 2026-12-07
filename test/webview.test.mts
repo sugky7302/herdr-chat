@@ -33,7 +33,7 @@ const bundle = await build({
   }],
 });
 
-function fixture(language = 'zh-TW', browserLanguage = 'en-US', editorPane?: string) {
+function fixture(language = 'zh-TW', browserLanguage = 'en-US', editorPane?: string, paneIdOverride?: string) {
   const window = new Window({ url: 'http://localhost', settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } });
   const document = window.document;
   document.documentElement.lang = language;
@@ -41,7 +41,7 @@ function fixture(language = 'zh-TW', browserLanguage = 'en-US', editorPane?: str
   document.body.innerHTML = '<div id="app"></div>';
   if (editorPane) document.body.dataset.editorPane = encodeURIComponent(editorPane);
   const sent: any[] = [];
-  const paneId = 'wE:p1';
+  const paneId = paneIdOverride ?? 'wE:p1';
   const state: any = {
     connected: true, repoName: 'test', repoRoot: '/tmp/test', worktrees: [], workspaceId: 'wE', workspaceLabel: 'test', presets: [],
     spaces: [{ id: 's1', label: 'test', cwd: '/tmp/test', focused: true, desktop: true, projectWorktree: true }],
@@ -1011,5 +1011,49 @@ test('transcriptPatch 以 null 清除確認選項，鏡像仍保持訂閱', asyn
     }));
     f.emit(serialized);
     assert.equal(f.document.querySelector('.dialog-card'), null, 'null 清除後應移除確認卡片');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('拖曳檔案到對話頁：dragover 一律 preventDefault，drop 解析 VS Code 與作業系統格式', async () => {
+  const f = fixture();
+  try {
+    const over = new f.window.Event('dragover', { bubbles: true, cancelable: true }) as any;
+    over.dataTransfer = { types: [], dropEffect: '' };
+    f.window.dispatchEvent(over);
+    assert.equal(over.defaultPrevented, true, 'dragover 必須 preventDefault 才會觸發 drop');
+    assert.equal(over.dataTransfer.dropEffect, 'copy');
+
+    const dropWith = (payload: Record<string, string>) => {
+      const event = new f.window.Event('drop', { bubbles: true, cancelable: true }) as any;
+      event.dataTransfer = { types: Object.keys(payload), files: [], getData: (type: string) => payload[type] ?? '' };
+      f.window.dispatchEvent(event);
+      return f.sent.filter((message) => message.type === 'dropUris').at(-1);
+    };
+
+    // VS Code 檔案總管（Shift 拖曳）
+    assert.deepEqual(structuredClone(dropWith({ resourceurls: JSON.stringify(['file:///tmp/a.ts']) })),
+      { type: 'dropUris', paneId: f.paneId, uris: ['file:///tmp/a.ts'] });
+    // URI 清單
+    assert.deepEqual(structuredClone(dropWith({ 'text/uri-list': 'file:///tmp/b.ts\r\nfile:///tmp/c.ts' })).uris,
+      ['file:///tmp/b.ts', 'file:///tmp/c.ts']);
+    // 編輯器分頁拖曳
+    assert.deepEqual(structuredClone(dropWith({ CodeEditors: JSON.stringify([{ resource: 'file:///tmp/d.ts' }]) })).uris,
+      ['file:///tmp/d.ts']);
+    // 純文字路徑
+    assert.deepEqual(structuredClone(dropWith({ 'text/plain': '/tmp/e.ts' })).uris, ['/tmp/e.ts']);
+    // 一般文字不當成檔案
+    const before = f.sent.filter((message) => message.type === 'dropUris').length;
+    dropWith({ 'text/plain': 'hello world' });
+    assert.equal(f.sent.filter((message) => message.type === 'dropUris').length, before);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('工具列只顯示短 pane 位址，完整 ID 留在 title', async () => {
+  const full = 'core:d7604ec0b36dcb15c692f65be95deaeb:terminal:t1y';
+  const f = fixture('zh-TW', 'en-US', undefined, full);
+  try {
+    const heading = f.document.querySelector('.agent-heading')!;
+    assert.equal(heading.getAttribute('title'), full);
+    assert.equal(heading.querySelector('.agent-id')!.textContent, 't1y');
   } finally { await f.window.happyDOM.close(); }
 });

@@ -1,5 +1,12 @@
 # 版本紀錄
 
+## Unreleased
+
+### 修正
+
+- 修正從 VS Code 檔案總管或作業系統拖曳檔案到對話頁時無反應：dragover 一律 preventDefault，drop 支援 URI 清單、resourceurls、CodeEditors 與純文字路徑。
+- Agent 工具列只顯示短 pane 位址（例如 `t1y`），完整 ID 留在滑過提示，不再撐満寬度。
+
 ## 0.5.5 — 2026-12-07
 
 ### Agent 對話與 Space 導覽
