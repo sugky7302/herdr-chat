@@ -1240,3 +1240,27 @@ test('固定在頂端時提供「顯示較多」展開長問題', async () => {
     assert.equal(more.textContent, '顯示較多');
   } finally { await f.window.happyDOM.close(); }
 });
+
+test('輸入 $ 會向 host 要求 agent 清單，選取後插入短 pane 位址', async () => {
+  const f = fixture();
+  try {
+    const input = f.input();
+    input.focus();
+    input.value = '$'; input.setSelectionRange(1, 1); input.dispatchEvent(new f.window.Event('input'));
+    await new Promise((resolve) => f.window.setTimeout(resolve, 60));
+    const request = f.sent.filter((message) => message.type === 'complete').at(-1);
+    assert.equal(request.trigger, '$');
+    assert.equal(request.query, '');
+
+    f.emit({ type: 'completions', requestId: request.requestId, items: [
+      { label: 't1y', insert: 't1y ', description: 'pi · herdr-vscode', kind: 'agent' },
+      { label: 't21', insert: 't21 ', description: 'codex · herdr-vscode', kind: 'agent' },
+    ] });
+    assert.equal(f.document.querySelectorAll('.completion-item').length, 2);
+    assert.match(f.document.querySelector('.completion-item')!.textContent!, /t1y/);
+
+    const first = f.document.querySelector<DOMElement>('.completion-item')!;
+    first.dispatchEvent(new f.window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    assert.equal(f.input().value, 't1y ', '$ 被取代成短位址');
+  } finally { await f.window.happyDOM.close(); }
+});

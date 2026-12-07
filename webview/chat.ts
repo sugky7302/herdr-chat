@@ -27,7 +27,7 @@ export interface ChatHost {
 export type Draft = ConversationDraft;
 
 interface CompletionState {
-  trigger: '/' | '@';
+  trigger: '/' | '@' | '$';
   start: number;
   query: string;
   items: CompletionItem[];
@@ -619,7 +619,7 @@ export class ChatView {
       const start = textarea.selectionStart ?? textarea.value.length;
       const before = textarea.value.slice(0, start);
       const needsSpace = before && !/\s$/.test(before);
-      const text = trigger === '/' ? '/' : `${needsSpace ? ' ' : ''}@`;
+      const text = trigger === '/' ? '/' : `${needsSpace ? ' ' : ''}${trigger}`;
       if (trigger === '/' && textarea.value.trim()) {
         textarea.value = '/' + textarea.value.replace(/^\//, '');
         textarea.setSelectionRange(1, 1);
@@ -633,6 +633,7 @@ export class ChatView {
     const toolbar: HTMLElement[] = [
       h('button', { type: 'button', class: 'tool-button', title: t("Attach files"), 'aria-label': t("Attach files"), onclick: () => send({ type: 'pickFiles', paneId }) }, icon('attach')),
       h('button', { type: 'button', class: 'tool-button trigger', title: t("Mention a file (@)"), 'aria-label': t("Mention a file"), onclick: () => insertTrigger('@') }, '@'),
+      h('button', { type: 'button', class: 'tool-button trigger', title: t("Mention an agent ($)"), 'aria-label': t("Mention an agent"), onclick: () => insertTrigger('$') }, '$'),
       h('button', { type: 'button', class: `tool-button trigger action-trigger ${this.actionMenuOpen ? 'open' : ''}`, title: t("Commands (/)"), 'aria-label': t("Commands"), 'aria-expanded': String(this.actionMenuOpen), onclick: (event: MouseEvent) => {
         event.stopPropagation();
         this.toggleActionMenu(paneId);
@@ -1129,9 +1130,11 @@ export class ChatView {
     const before = textarea.value.slice(0, caret);
     const slash = /^\/([^\s]*)$/.exec(before);
     const at = /(^|\s)@([^\s@]*)$/.exec(before);
-    let next: { trigger: '/' | '@'; start: number; query: string } | null = null;
+    const dollar = /(^|\s)\$([^\s$]*)$/.exec(before);
+    let next: { trigger: '/' | '@' | '$'; start: number; query: string } | null = null;
     if (slash) next = { trigger: '/', start: 0, query: slash[1] };
     else if (at) next = { trigger: '@', start: caret - at[2].length - 1, query: at[2] };
+    else if (dollar) next = { trigger: '$', start: caret - dollar[2].length - 1, query: dollar[2] };
     if (!next) {
       this.closeCompletion();
       return;
@@ -1189,7 +1192,7 @@ export class ChatView {
             this.accept(item);
           },
         },
-        item.kind === 'file' ? this.host.icon('file') : null,
+        item.kind === 'file' ? this.host.icon('file') : item.kind === 'agent' ? this.host.icon('bot') : null,
         h('span', { class: 'completion-label' }, item.label),
         item.description ? h('span', { class: 'completion-desc' }, item.description) : null,
       ),

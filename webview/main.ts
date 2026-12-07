@@ -543,6 +543,13 @@ function renderSpace(space: SpaceView, tabs: TabView[]): HTMLElement {
   );
 }
 
+/** 清單上的 agent 摘要：種類加上短 pane 位址（例如 t1y·pi）。 */
+function agentSummary(agents: AgentView[]): string {
+  const named = agents.filter((agent) => agent.kind);
+  if (!named.length) return t("No agents");
+  return named.map((agent) => `${shortPaneId(agent.paneId)}·${agent.kind}`).join(' · ');
+}
+
 function renderTaskRow(tab: TabView): HTMLElement {
   return rowItem(
     h('button',
@@ -555,7 +562,7 @@ function renderTaskRow(tab: TabView): HTMLElement {
       h('span', { class: 'row-text' },
         h('span', { class: 'row-title' }, tabTitle(tab), tab.agents.some((agent) => hasDraft(agent.paneId)) ? draftMark() : null),
         h('span', { class: 'row-sub' },
-          `#${tab.number} · ${new Intl.ListFormat(getIntlLocale()).format(tab.agents.filter((agent) => agent.kind).map((agent) => agent.kind!)) || t("No agents")}`,
+          `#${tab.number} · ${agentSummary(tab.agents)}`,
         ),
       ),
     ),

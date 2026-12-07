@@ -168,6 +168,8 @@ export const webviewMessages: Record<string, string> = {
   "Memory content": "記憶內容",
   "Memory title": "記憶標題",
   "Mention a file": "提及檔案",
+  "Mention an agent ($)": "提及 agent（$）",
+  "Mention an agent": "提及 agent",
   "Mention a file (@)": "提及檔案（@）",
   "Message": "訊息",
   "Message, / commands, @ files (Enter to send)": "輸入訊息，/ 指令，@ 檔案（Enter 送出）",

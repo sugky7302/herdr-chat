@@ -133,7 +133,7 @@ export interface CompletionItem {
   label: string;
   insert: string;
   description?: string;
-  kind: 'command' | 'file';
+  kind: 'command' | 'file' | 'agent';
 }
 
 export interface Transcript {
@@ -239,7 +239,7 @@ export type FromWebview =
   | { type: 'closeTab'; tabId: string }
   | { type: 'renamePane'; paneId: string }
   | { type: 'closePane'; paneId: string }
-  | { type: 'complete'; requestId: number; paneId: string; trigger: '/' | '@'; query: string }
+  | { type: 'complete'; requestId: number; paneId: string; trigger: '/' | '@' | '$'; query: string }
   | { type: 'pickFiles'; paneId: string }
   | { type: 'dropUris'; paneId: string; uris: string[] }
   | { type: 'dropFiles'; paneId: string; files: { name: string; base64: string }[] }

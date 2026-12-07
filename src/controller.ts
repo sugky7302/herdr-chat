@@ -28,6 +28,7 @@ import {
   toPresetView,
   type AgentPreset,
 } from './presets';
+import { shortPaneId } from './shared';
 import type { AgentView, CompletionItem, FromWebview, ProjectState, SpaceView, TabView, ToWebview, Transcript, TranscriptPatchMeta, WorktreeView } from './shared';
 import { TranscriptSource } from './transcript/source';
 import { AGENT_CATALOG } from './settings/catalog';
@@ -1286,12 +1287,38 @@ export class Controller implements vscode.Disposable {
 
   // ---------- @ 與 / 補全 ----------
 
-  async complete(paneId: string, trigger: '/' | '@', query: string): Promise<CompletionItem[]> {
+  async complete(paneId: string, trigger: '/' | '@' | '$', query: string): Promise<CompletionItem[]> {
     const root = this.paneCheckout(paneId);
     if (trigger === '@') return this.completeFiles(query, root);
+    if (trigger === '$') return this.completeAgents(query);
     const pane = this.pane(paneId);
     const preset = this.presetOf(paneId);
     return this.commands.list(pane?.agent ?? preset?.kind ?? null, root, preset?.slashCommands ?? [], query);
+  }
+
+  /**
+   * `$` 補全：列出所有 agent 的短位址（herdr CLI 也認得的 pane id）。
+   * 輸入 `$` 列出全部，`$t2` 只留符合的。
+   */
+  private async completeAgents(query: string): Promise<CompletionItem[]> {
+    const lower = query.toLowerCase();
+    const panes = await this.livePanes().catch(() => []);
+    const tabs = this.state?.tabs ?? [];
+    return panes
+      .filter((pane) => Boolean(pane.agent))
+      .map((pane) => {
+        const tab = tabs.find((item) => item.tabId === pane.tab_id);
+        const id = shortPaneId(pane.pane_id);
+        return {
+          id,
+          label: id,
+          description: [pane.agent, tab?.label].filter(Boolean).join(' · '),
+        };
+      })
+      .filter((item) => !lower || item.id.toLowerCase().includes(lower) || item.description.toLowerCase().includes(lower))
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .slice(0, 40)
+      .map((item) => ({ label: item.label, description: item.description, insert: `${item.id} `, kind: 'agent' as const }));
   }
 
   private async completeFiles(query: string, root: string): Promise<CompletionItem[]> {
