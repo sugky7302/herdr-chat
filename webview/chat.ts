@@ -142,6 +142,7 @@ export class ChatView {
     this.messages.scrollTop = this.messages.scrollHeight;
     this.syncScrollButton();
     this.syncStickyTurns();
+    this.syncClampable();
   }
 
   private scrollFrame: number | undefined;
@@ -153,6 +154,7 @@ export class ChatView {
     this.scrollFrame = window.requestAnimationFrame(() => {
       this.scrollFrame = undefined;
       this.syncStickyTurns();
+      this.syncClampable();
     });
   }
 
@@ -173,6 +175,18 @@ export class ChatView {
       const rect = turn.getBoundingClientRect();
       const stuck = scrollTop >= contentTop - 2 && rect.bottom > top;
       turn.classList.toggle('stuck', stuck);
+    }
+  }
+
+  /** 標記內容超過 3 行的問題，只有這些需要「顯示較多」。 */
+  private syncClampable(): void {
+    const messages = this.messages;
+    if (!messages) return;
+    for (const turn of messages.querySelectorAll<HTMLElement>('.exchange > .turn.user')) {
+      const text = turn.querySelector<HTMLElement>('.bubble-text');
+      if (!text) continue;
+      const overflowing = text.scrollHeight - text.clientHeight > 2;
+      turn.classList.toggle('clampable', overflowing || turn.classList.contains('expanded'));
     }
   }
 
@@ -215,6 +229,8 @@ export class ChatView {
     if (this.atBottom) this.messages.scrollTop = this.messages.scrollHeight;
     this.syncScrollButton();
     this.syncStickyTurns();
+    // 版面完成後再量測一次，字型載入或換行改變時才不會漏掉「顯示較多」。
+    window.requestAnimationFrame(() => this.syncClampable());
   }
 
   /** 依使用者訊息切回合。每回合的工具與中間回覆摺疊成「執行過程」，只保留最終回覆。 */

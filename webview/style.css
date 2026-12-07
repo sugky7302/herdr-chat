@@ -718,25 +718,15 @@ a { color: var(--vscode-textLink-foreground); }
   z-index: 3;
   background: var(--vscode-sideBar-background, var(--vscode-editor-background));
 }
-/* 固定在上方時只留 3 行，其餘以省略號收尾，避免佔滿閱讀空間。
-   Chromium 支援 scroll-state 容器查詢時由 CSS 直接判斷，JS 的 .stuck 為後備。 */
-.exchange > .turn.user { container-type: scroll-state; }
-@container scroll-state(stuck: top) {
-  .bubble-text {
-    display: -webkit-box;
-    -webkit-line-clamp: 3;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-}
-.turn.user.stuck .bubble-text {
+/* 使用者的問題預設只顯示 3 行，超過的部分以省略號收尾（不管是否固定在上方）。 */
+.bubble-text {
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
 .turn.user.stuck .bubble { box-shadow: 0 4px 8px -6px rgba(0, 0, 0, 0.45); }
-/* 貼齊頂端且被收合時，提供「顯示較多」展開全文。 */
+/* 內容超過 3 行時才顯示「顯示較多」。 */
 .bubble-more {
   display: none;
   align-self: flex-start;
@@ -749,12 +739,11 @@ a { color: var(--vscode-textLink-foreground); }
   cursor: pointer;
 }
 .bubble-more:hover { text-decoration: underline; }
-.turn.user.stuck .bubble-more { display: inline-block; }
+.turn.user.clampable .bubble-more { display: inline-block; }
 .turn.user.expanded .bubble-text {
   display: block;
   -webkit-line-clamp: unset;
   -webkit-box-orient: initial;
-  overflow: hidden;
 }
 
 /* markdown 排版 */
