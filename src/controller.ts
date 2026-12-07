@@ -1304,15 +1304,19 @@ export class Controller implements vscode.Disposable {
     const lower = query.toLowerCase();
     const panes = await this.livePanes().catch(() => []);
     const tabs = this.state?.tabs ?? [];
+    const spaces = this.state?.spaces ?? [];
     return panes
       .filter((pane) => Boolean(pane.agent))
       .map((pane) => {
         const tab = tabs.find((item) => item.tabId === pane.tab_id);
+        const space = spaces.find((item) => item.id === tab?.spaceId);
         const id = shortPaneId(pane.pane_id);
+        // 分頁名稱常常只是數字（herdr 的預設編號），改用 space 名稱加編號說明位置。
+        const tabName = tab?.label && !/^\d+$/.test(tab.label) ? tab.label : tab ? `#${tab.number}` : undefined;
         return {
           id,
           label: id,
-          description: [pane.agent, tab?.label].filter(Boolean).join(' · '),
+          description: [pane.agent, space?.label, tabName].filter(Boolean).join(' · '),
         };
       })
       .filter((item) => !lower || item.id.toLowerCase().includes(lower) || item.description.toLowerCase().includes(lower))
