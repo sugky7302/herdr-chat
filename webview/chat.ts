@@ -164,9 +164,14 @@ export class ChatView {
     const messages = this.messages;
     if (!messages) return;
     const top = messages.getBoundingClientRect().top;
-    for (const turn of messages.querySelectorAll<HTMLElement>('.exchange > .turn.user')) {
+    const scrollTop = messages.scrollTop;
+    for (const group of messages.querySelectorAll<HTMLElement>('.exchange')) {
+      const turn = group.firstElementChild as HTMLElement | null;
+      if (!turn || !turn.classList.contains('user')) continue;
+      // 以內容座標判斷是否已貼齊頂端，避免子像素與 padding 造成的誤差。
+      const contentTop = group.getBoundingClientRect().top - top + scrollTop;
       const rect = turn.getBoundingClientRect();
-      const stuck = rect.top <= top + 1 && rect.bottom > top;
+      const stuck = scrollTop >= contentTop - 2 && rect.bottom > top;
       turn.classList.toggle('stuck', stuck);
     }
   }

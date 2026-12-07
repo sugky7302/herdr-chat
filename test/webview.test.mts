@@ -1190,3 +1190,30 @@ test('多行編輯時 ↑ 不搶游標，除非游標在開頭', async () => {
     assert.equal(f.input().value, '第一則');
   } finally { await f.window.happyDOM.close(); }
 });
+
+test('問題貼齊頂端時加上 stuck 以便收合行數', async () => {
+  const f = fixture();
+  try {
+    f.transcript.messages = [
+      { id: 'u1', role: 'user', text: '很長的第一個問題' },
+      { id: 'a1', role: 'assistant', text: '回覆一' },
+      { id: 'u2', role: 'user', text: '第二個問題' },
+      { id: 'a2', role: 'assistant', text: '回覆二' },
+    ];
+    f.updateTranscript();
+    const messages = f.document.querySelector<DOMElement>('.messages')!;
+    // 模擬版面：訊息區在 y=0，第一個 exchange 已經捲出上方，第二個還沒到。
+    (messages as any).getBoundingClientRect = () => ({ top: 0, bottom: 400, left: 0, right: 300, height: 400, width: 300 });
+    const groups = Array.from(f.document.querySelectorAll<DOMElement>('.exchange'));
+    (groups[0] as any).getBoundingClientRect = () => ({ top: -120, bottom: 60, left: 0, right: 300, height: 180, width: 300 });
+    (groups[1] as any).getBoundingClientRect = () => ({ top: 60, bottom: 240, left: 0, right: 300, height: 180, width: 300 });
+    (groups[0].firstElementChild as any).getBoundingClientRect = () => ({ top: 0, bottom: 40, left: 0, right: 300, height: 40, width: 300 });
+    (groups[1].firstElementChild as any).getBoundingClientRect = () => ({ top: 60, bottom: 100, left: 0, right: 300, height: 40, width: 300 });
+
+    messages.scrollTop = 200;
+    messages.dispatchEvent(new f.window.Event('scroll'));
+    await new Promise((resolve) => f.window.requestAnimationFrame(() => resolve(null)));
+    assert.equal(groups[0].firstElementChild!.classList.contains('stuck'), true, '第一個問題已貼齊頂端');
+    assert.equal(groups[1].firstElementChild!.classList.contains('stuck'), false, '第二個問題還沒貼齊');
+  } finally { await f.window.happyDOM.close(); }
+});
