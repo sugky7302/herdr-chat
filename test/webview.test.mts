@@ -1129,3 +1129,41 @@ test('拖放解析 VS Code 檔案總管的 CodeFiles（\0 分隔）與 resourceu
     assert.deepEqual(drop({ CodeEditors: JSON.stringify([{ resource: 'file:///tmp/e.ts' }]) }), ['file:///tmp/e.ts']);
   } finally { await f.window.happyDOM.close(); }
 });
+
+test('在輸入框貼上 VS Code 檔案總管複製的檔案會附加，不會貼成文字', async () => {
+  const f = fixture();
+  try {
+    const input = f.input();
+    const event = new f.window.Event('paste', { bubbles: true, cancelable: true }) as any;
+    event.clipboardData = { types: ['CodeFiles', 'text/plain'], files: [], getData: (type: string) => type === 'CodeFiles' ? '\0/tmp/a.ts' : '' };
+    input.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true, '攔截貼上，不把路徑貼成文字');
+    assert.deepEqual(structuredClone(f.sent.filter((m) => m.type === 'dropUris').at(-1)),
+      { type: 'dropUris', paneId: f.paneId, uris: ['/tmp/a.ts'] });
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('一般文字貼上仍照常貼成文字', async () => {
+  const f = fixture();
+  try {
+    const input = f.input();
+    const event = new f.window.Event('paste', { bubbles: true, cancelable: true }) as any;
+    event.clipboardData = { types: ['text/plain'], files: [], getData: () => 'hello' };
+    input.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+    assert.equal(f.sent.filter((m) => m.type === 'dropUris').length, 0);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('拖曳被 VS Code 取消時，覆蓋層會在逾時後自動收起', async () => {
+  const f = fixture();
+  try {
+    const enter = new f.window.Event('dragenter', { bubbles: true, cancelable: true }) as any;
+    enter.dataTransfer = { types: ['CodeFiles'], dropEffect: '' };
+    f.window.dispatchEvent(enter);
+    assert.equal(f.document.body.classList.contains('dragging'), true);
+    // 沒有 drop / dragleave 時靠 watchdog 收起。
+    await new Promise((resolve) => f.window.setTimeout(resolve, 2200));
+    assert.equal(f.document.body.classList.contains('dragging'), false);
+  } finally { await f.window.happyDOM.close(); }
+});

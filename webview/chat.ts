@@ -504,11 +504,23 @@ export class ChatView {
       if (!this.actionMenuOpen) this.closeCompletion();
     }, 150);
     textarea.onpaste = (event) => {
-      const files = Array.from(event.clipboardData?.files ?? []);
+      const data = event.clipboardData;
+      if (!data) return;
+      const files = Array.from(data.files ?? []);
       if (files.length) {
         event.preventDefault();
         void this.uploadFiles(paneId, files);
+        return;
       }
+      // 在 VS Code 檔案總管 Cmd/Ctrl+C 複製檔案後直接貼上：不需要拖曳或 Shift。
+      const types = Array.from(data.types ?? []);
+      const fileTypes = types.some((type) => type.toLowerCase().includes('uri-list')
+        || type === 'resourceurls' || type.toLowerCase() === 'codefiles' || type.toLowerCase() === 'codeeditors');
+      if (!fileTypes) return;
+      const uris = extractDroppedUris(data);
+      if (!uris.length) return;
+      event.preventDefault();
+      this.host.send({ type: 'dropUris', paneId, uris });
     };
 
     const submit = () => {
@@ -923,10 +935,23 @@ export class ChatView {
       { class: 'drop-overlay', 'aria-hidden': 'true' },
       h('div', { class: 'drop-plus' }, '+'),
       h('div', {}, t("Drop to attach files")),
-      h('div', { class: 'drop-sub' }, t("Hold Shift when dragging from the VS Code Explorer")),
+      h('div', { class: 'drop-sub' }, t("From the VS Code Explorer, copy the file and paste it in the message box")),
     );
     document.body.append(overlay);
     let depth = 0;
+    let watchdog: number | undefined;
+    const reset = () => {
+      depth = 0;
+      window.clearTimeout(watchdog);
+      watchdog = undefined;
+      document.body.classList.remove('dragging');
+    };
+    // VS Code 檔案總管的拖曳若沒有按 Shift，工作台會在 drop 前就取消，
+    // 連 dragleave 都不會送出，所以靠計時器把覆蓋層收掉，避免卡住。
+    const arm = () => {
+      window.clearTimeout(watchdog);
+      watchdog = window.setTimeout(reset, 2000);
+    };
     const active = () => this.paneId !== null && Boolean(this.messages?.isConnected);
     const looksLikeFiles = (event: DragEvent) => {
       const types = Array.from(event.dataTransfer?.types ?? []);
@@ -942,20 +967,28 @@ export class ChatView {
       if (!looksLikeFiles(event)) return;
       depth++;
       document.body.classList.add('dragging');
+      arm();
     });
     window.addEventListener('dragover', (event) => {
       if (!active()) return;
       // 必須無條件 preventDefault，否則 drop 不會觸發。
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+      if (document.body.classList.contains('dragging')) arm();
     });
-    window.addEventListener('dragleave', () => {
+    window.addEventListener('dragleave', (event) => {
+      if (!event.relatedTarget) {
+        reset();
+        return;
+      }
       depth = Math.max(0, depth - 1);
-      if (!depth) document.body.classList.remove('dragging');
+      if (!depth) reset();
     });
+    window.addEventListener('dragend', reset);
+    window.addEventListener('blur', reset);
+    document.addEventListener('mouseup', reset, true);
     window.addEventListener('drop', (event) => {
-      depth = 0;
-      document.body.classList.remove('dragging');
+      reset();
       if (!active()) return;
       event.preventDefault();
       const paneId = this.paneId!;

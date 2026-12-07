@@ -9,6 +9,7 @@
 
 ### 修正
 
+- 拖曳檔案：覆蓋層在被 VS Code 取消拖曳時會自動收起，不再卡住；新增「複製檔案後在輸入框貼上」即可附加（不需 Shift，不會觸發系統的拖放工具）。
 - 重新載入視窗後直接開啟對話時一律顯示對話頁，不再停留於先前的協作／記憶頁而讓 agent 看起來沒有讀取對話。
 - 拖放檔案支援 VS Code 檔案總管的 `CodeFiles`（\0 分隔）、`resourceurls`、`CodeEditors` 與 URI 清單，並在對話頁顯示時即可使用。
 - 修正從 VS Code 檔案總管或作業系統拖曳檔案到對話頁時無反應：dragover 一律 preventDefault，drop 支援 URI 清單、resourceurls、CodeEditors 與純文字路徑。
