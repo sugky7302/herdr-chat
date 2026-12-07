@@ -269,6 +269,8 @@ export const webviewMessages: Record<string, string> = {
   "Worker": "執行者",
   "Working…": "工作中…",
   "Your message": "你的訊息",
+  "Show more": "顯示較多",
+  "Show less": "顯示較少",
   "Your message (sending)": "你的訊息（傳送中）",
   "week": "週",
   "{0} (pane closed)": "{0}（pane 已關閉）",

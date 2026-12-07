@@ -735,7 +735,27 @@ a { color: var(--vscode-textLink-foreground); }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.turn.user.stuck .bubble { cursor: pointer; box-shadow: 0 4px 8px -6px rgba(0, 0, 0, 0.45); }
+.turn.user.stuck .bubble { box-shadow: 0 4px 8px -6px rgba(0, 0, 0, 0.45); }
+/* 貼齊頂端且被收合時，提供「顯示較多」展開全文。 */
+.bubble-more {
+  display: none;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--vscode-textLink-foreground);
+  font-size: 0.85em;
+  cursor: pointer;
+}
+.bubble-more:hover { text-decoration: underline; }
+.turn.user.stuck .bubble-more { display: inline-block; }
+.turn.user.expanded .bubble-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  -webkit-box-orient: initial;
+  overflow: hidden;
+}
 
 /* markdown 排版 */
 .markdown p { margin: 0 0 0.6em; }

@@ -296,23 +296,24 @@ export class ChatView {
 
   private renderUserMessage(message: ChatMessage): HTMLElement {
     const { h } = this.host;
-    const exchange = this.messages;
-    return h('div', { class: 'turn user', 'aria-label': t("Your message") },
-      h('div', {
-        class: 'bubble',
-        title: message.text,
-        onclick: () => {
-          // 固定在上方且被收合時，點一下捲回這則問題的開頭。
-          const turn = exchange?.querySelectorAll<HTMLElement>('.exchange > .turn.user');
-          const self = Array.from(turn ?? []).find((item) => item.textContent === message.text);
-          if (!self || !self.classList.contains('stuck') || !exchange) return;
-          const group = self.parentElement;
-          if (!group) return;
-          const offset = group.getBoundingClientRect().top - exchange.getBoundingClientRect().top;
-          exchange.scrollTo({ top: exchange.scrollTop + offset, behavior: 'smooth' });
-        },
-      }, h('div', { class: 'bubble-text' }, message.text)),
+    const turn = h('div', { class: 'turn user', 'aria-label': t("Your message") });
+    const more = h('button', {
+      type: 'button',
+      class: 'bubble-more',
+      onclick: (event: MouseEvent) => {
+        // 展開／收合固定在頂端的長問題，不要觸發「捲回問題開頭」。
+        event.stopPropagation();
+        const expanded = turn.classList.toggle('expanded');
+        more.textContent = expanded ? t("Show less") : t("Show more");
+      },
+    }, t("Show more"));
+    turn.append(
+      h('div', { class: 'bubble', title: message.text },
+        h('div', { class: 'bubble-text' }, message.text),
+        more,
+      ),
     );
+    return turn;
   }
 
   private renderAssistantMessage(message: ChatMessage, agent: AgentView | undefined): HTMLElement {

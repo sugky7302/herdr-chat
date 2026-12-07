@@ -1217,3 +1217,26 @@ test('問題貼齊頂端時加上 stuck 以便收合行數', async () => {
     assert.equal(groups[1].firstElementChild!.classList.contains('stuck'), false, '第二個問題還沒貼齊');
   } finally { await f.window.happyDOM.close(); }
 });
+
+test('固定在頂端時提供「顯示較多」展開長問題', async () => {
+  const f = fixture();
+  try {
+    f.transcript.messages = [
+      { id: 'u1', role: 'user', text: '很長的問題' },
+      { id: 'a1', role: 'assistant', text: '回覆' },
+    ];
+    f.updateTranscript();
+    const turn = f.document.querySelector<DOMElement>('.exchange > .turn.user')!;
+    const more = turn.querySelector<DOMElement>('.bubble-more')!;
+    assert.ok(more, '有顯示較多按鈕');
+    assert.equal(more.textContent, '顯示較多');
+
+    turn.classList.add('stuck');
+    more.click();
+    assert.equal(turn.classList.contains('expanded'), true, '點擊後展開');
+    assert.equal(more.textContent, '顯示較少');
+    more.click();
+    assert.equal(turn.classList.contains('expanded'), false, '再點擊收合');
+    assert.equal(more.textContent, '顯示較多');
+  } finally { await f.window.happyDOM.close(); }
+});
