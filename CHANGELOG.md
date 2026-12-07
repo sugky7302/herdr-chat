@@ -1,6 +1,6 @@
 # 版本紀錄
 
-## Unreleased
+## 0.5.5 — 2026-12-07
 
 ### 新增
 
@@ -11,14 +11,10 @@
 ### 修正
 
 - 拖曳檔案：覆蓋層在被 VS Code 取消拖曳時會自動收起，不再卡住。
-- 拖放沒有可用資料時會顯示實際的拖放類型，方便回報問題。
 - 修正 `/` 命令按鈕改用固定類別定位（先前依位置查詢，新增按鈕後會抓錯）。
 - 重新載入視窗後直接開啟對話時一律顯示對話頁，不再停留於先前的協作／記憶頁而讓 agent 看起來沒有讀取對話。
-- 拖放檔案支援 VS Code 檔案總管的 `CodeFiles`（\0 分隔）、`resourceurls`、`CodeEditors` 與 URI 清單，並在對話頁顯示時即可使用。
-- 修正從 VS Code 檔案總管或作業系統拖曳檔案到對話頁時無反應：dragover 一律 preventDefault，drop 支援 URI 清單、resourceurls、CodeEditors 與純文字路徑。
+- 拖曳檔案到對話頁時一律 preventDefault 並解析 VS Code 檔案總管（`CodeFiles`／`resourceurls`／`CodeEditors`）與作業系統（URI 清單、檔案）格式；被 VS Code 取消拖曳時覆蓋層會自動收起。
 - Agent 工具列只顯示短 pane 位址（例如 `t1y`），完整 ID 留在滑過提示，不再撐満寬度。
-
-## 0.5.5 — 2026-12-07
 
 ### Agent 對話與 Space 導覽
 
