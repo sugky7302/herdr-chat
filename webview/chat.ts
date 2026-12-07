@@ -92,7 +92,6 @@ export class ChatView {
 
   constructor(private readonly host: ChatHost) {
     this.installDrop();
-    this.installPasteProbe();
   }
 
   /** 建立對話頁的主體。工具列由呼叫端負責。 */
@@ -510,21 +509,10 @@ export class ChatView {
       if (!this.actionMenuOpen) this.closeCompletion();
     }, 150);
     textarea.onpaste = (event) => {
-      const data = event.clipboardData;
-      if (!data) return;
-      const files = Array.from(data.files ?? []);
-      if (files.length) {
-        event.preventDefault();
-        void this.uploadFiles(paneId, files);
-        return;
-      }
-      // 在 VS Code 檔案總管 Cmd/Ctrl+C 複製檔案後直接貼上：不需要拖曳或 Shift。
-      // webview 不一定看得到 CodeFiles 等自訂格式，所以連純文字路徑也一併嘗試。
-      const uris = extractDroppedUris(data);
-      if (!uris.length) return;
+      const files = Array.from(event.clipboardData?.files ?? []);
+      if (!files.length) return;
       event.preventDefault();
-      this.host.send({ type: 'dropUris', paneId, uris });
-      this.flash(t("Files attached: {0}", uris.length));
+      void this.uploadFiles(paneId, files);
     };
 
     const submit = () => {
@@ -579,7 +567,6 @@ export class ChatView {
 
     const toolbar: HTMLElement[] = [
       h('button', { type: 'button', class: 'tool-button', title: t("Attach files"), 'aria-label': t("Attach files"), onclick: () => send({ type: 'pickFiles', paneId }) }, icon('attach')),
-      h('button', { type: 'button', class: 'tool-button', title: t("Attach clipboard file"), 'aria-label': t("Attach clipboard file"), onclick: () => send({ type: 'attachClipboardFiles', paneId }) }, icon('clipboard')),
       h('button', { type: 'button', class: 'tool-button trigger', title: t("Mention a file (@)"), 'aria-label': t("Mention a file"), onclick: () => insertTrigger('@') }, '@'),
       h('button', { type: 'button', class: `tool-button trigger action-trigger ${this.actionMenuOpen ? 'open' : ''}`, title: t("Commands (/)"), 'aria-label': t("Commands"), 'aria-expanded': String(this.actionMenuOpen), onclick: (event: MouseEvent) => {
         event.stopPropagation();
@@ -934,17 +921,6 @@ export class ChatView {
    * 注意：dragover 必須無條件 preventDefault，否則瀏覽器不會觸發 drop；
    * 也不能只用 dataTransfer.types 判斷——拖曳過程中 types 可能還沒公開。
    */
-  /** 診斷用：確認 webview 是否收到 paste 事件，以及剪貼簿可見的格式。 */
-  private installPasteProbe(): void {
-    document.addEventListener('paste', (event) => {
-      const data = (event as ClipboardEvent).clipboardData;
-      const types = data ? Array.from(data.types).join(', ') || '(empty)' : '(no clipboardData)';
-      const text = data?.getData('text/plain')?.slice(0, 120) ?? '';
-      const uris = data ? extractDroppedUris(data) : [];
-      this.flash(`paste: ${types}${text ? ` · text=${text}` : ''}${uris.length ? ` · uris=${uris.length}` : ''}`);
-    }, true);
-  }
-
   private installDrop(): void {
     const { h } = this.host;
     const overlay = h(
@@ -1024,9 +1000,6 @@ export class ChatView {
         void this.uploadFiles(paneId, files);
         return;
       }
-      // 沒有可用資料時把拖放類型顯示出來，方便判斷是 VS Code 還是解析問題。
-      const types = Array.from(data.types ?? []).join(', ') || t("none");
-      this.flash(t("Nothing to attach. Drop data: {0}", types));
     });
   }
 

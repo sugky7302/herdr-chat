@@ -331,12 +331,6 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
         case 'pickFiles':
           post({ type: 'attachments', paneId: message.paneId, paths: await c.pickFiles(message.paneId) });
           break;
-        case 'attachClipboardFiles': {
-          const paths = await c.clipboardFiles();
-          if (paths.length) post({ type: 'attachments', paneId: message.paneId, paths });
-          else void vscode.window.showInformationMessage(t("No file was found on the clipboard."));
-          break;
-        }
         case 'dropUris': {
           const paths = message.uris
             .map((value) => {
