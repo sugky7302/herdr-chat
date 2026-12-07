@@ -285,6 +285,7 @@ export const webviewMessages: Record<string, string> = {
   "Open in VS Code terminal (hc attach)": "在 VS Code 終端機開啟（hc attach）",
   "Terminal (read-only mirror)": "終端機（唯讀鏡像）",
   "Toggle live terminal": "切換即時終端機",
+  "Jump to the latest output": "跳到最新輸出",
   "Execution steps": "執行過程",
   "{0} steps": "{0} 個步驟",
   "Show the work that led to this reply": "顯示產生此回覆的過程",

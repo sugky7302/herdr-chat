@@ -638,6 +638,62 @@ a { color: var(--vscode-textLink-foreground); }
 
 /* ---------- 對話泡泡 ---------- */
 .messages { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0 12px; }
+
+/* ---------- 回到最底端（摹仿 ChatGPT）：圓形浮動按鈕，工作中換成跳舞的三點 ---------- */
+.messages-wrap { position: relative; display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; }
+.scroll-bottom {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  z-index: 4;
+  color: var(--vscode-icon-foreground, var(--vscode-foreground));
+  background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.45)));
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+  opacity: 0.96;
+  transition: background 0.12s ease, transform 0.12s ease;
+}
+.scroll-bottom[hidden] { display: none; }
+.scroll-bottom:hover { background: var(--vscode-toolbar-hoverBackground, var(--vscode-editorWidget-background)); }
+.scroll-bottom:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+.scroll-bottom-arrow {
+  width: 15px;
+  height: 15px;
+  background: currentColor;
+  --icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M8 3.5v9M3.8 8.4 8 12.6l4.2-4.2' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  -webkit-mask: var(--icon) center / contain no-repeat;
+  mask: var(--icon) center / contain no-repeat;
+}
+/* 工作中：箭頭隱藏，改顯示跳舞的三點。 */
+.scroll-bottom-dots { display: none; align-items: center; gap: 3px; }
+.scroll-bottom.working .scroll-bottom-arrow { display: none; }
+.scroll-bottom.working .scroll-bottom-dots { display: flex; }
+.scroll-bottom-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: scroll-dot 1s infinite ease-in-out;
+}
+.scroll-bottom-dots i:nth-child(2) { animation-delay: 0.15s; }
+.scroll-bottom-dots i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes scroll-dot {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.45; }
+  30% { transform: translateY(-3px); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scroll-bottom-dots i { animation: none; opacity: 0.8; }
+}
 .turn { padding: 6px 20px; }
 .turn + .turn { border-top: none; }
 .content { line-height: 1.55; overflow-wrap: anywhere; }

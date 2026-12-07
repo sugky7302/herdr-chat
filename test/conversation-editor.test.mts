@@ -68,6 +68,7 @@ test('編輯器重複開啟會聚焦同一分頁，並保留其他畫面的訂�
     ViewColumn: { Active: -1 },
     window: {
       registerWebviewViewProvider: (_: string, value: unknown) => { provider = value; },
+      registerUriHandler: () => ({ dispose() {} }),
       createWebviewPanel: (type: string, title: string, column: number) => {
         assert.equal(type, 'herdr.conversation');
         assert.equal(title, 'Herdr · Claude');

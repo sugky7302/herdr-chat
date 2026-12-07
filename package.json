@@ -19,7 +19,8 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onUri"
   ],
   "contributes": {
     "viewsContainers": {
@@ -410,7 +411,9 @@
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
     "test": "node --test --experimental-strip-types test/*.test.mts",
-    "package": "npx @vscode/vsce package --no-dependencies --allow-missing-repository"
+    "package": "npx @vscode/vsce package --no-dependencies --allow-missing-repository",
+    "install:local": "node scripts/install.mjs",
+    "install:no-reload": "node scripts/install.mjs --no-reload"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

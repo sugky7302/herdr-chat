@@ -40,6 +40,7 @@ const bundle = await build({
           export const Uri = {joinPath(base, ...parts) {const fsPath = [base.fsPath, ...parts].join('/'); return {fsPath, toString() {return fsPath;}};}};
           export const window = {
             registerWebviewViewProvider(id, provider) {state().provider = provider; return disposable();},
+            registerUriHandler() {return disposable();},
             async showInformationMessage(...args) {state().notices.push(args); return undefined;}
           };
           export const commands = {

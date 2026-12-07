@@ -43,6 +43,14 @@ export function activate(context: vscode.ExtensionContext): void {
       await claudeUsage.uninstall();
       void vscode.window.showInformationMessage(t("The original Claude statusLine settings have been restored."));
     }),
+    // 開發用：`open "vscode://arvin.herdr-vscode/reload"` 會重新載入視窗，
+    // 讓 scripts/install.mjs 不必透過鍵盤自動化（需要輔助使用權限）就能套用新的 vsix。
+    vscode.window.registerUriHandler({
+      handleUri: async (uri) => {
+        if (uri.path.replace(/^\/+/, '') !== 'reload') return;
+        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      },
+    }),
     provider,
   );
 }

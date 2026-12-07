@@ -60,6 +60,10 @@ export class ChatView {
   private paneId: string | null = null;
   private composer: HTMLElement | null = null;
   private messages: HTMLElement | null = null;
+  private messagesWrap: HTMLElement | null = null;
+  private scrollButton: HTMLElement | null = null;
+  /** 使用者是否停在最底端；捲動上去時顯示回到最新訊息的按鈕。 */
+  private atBottom = true;
   private composerKey = '';
   private slotKeys = { dialog: '', chips: '', toolbar: '' };
   private lastRevision = -1;
@@ -101,12 +105,52 @@ export class ChatView {
     this.composingElement = null;
     this.composerParts = null;
     this.messages = this.host.h('div', { class: 'messages', role: 'log', 'aria-live': 'polite' });
+    this.messages.addEventListener('scroll', () => this.syncScrollButton());
+    this.scrollButton = this.host.h(
+      'button',
+      {
+        type: 'button',
+        class: 'scroll-bottom',
+        hidden: true,
+        title: t("Scroll to latest message"),
+        'aria-label': t("Scroll to latest message"),
+        onclick: () => this.scrollToLatest(),
+      },
+      this.host.h('span', { class: 'scroll-bottom-arrow', 'aria-hidden': 'true' }),
+      this.host.h('span', { class: 'scroll-bottom-dots', 'aria-hidden': 'true' },
+        this.host.h('i'), this.host.h('i'), this.host.h('i')),
+    );
+    this.messagesWrap = this.host.h('div', { class: 'messages-wrap' }, this.messages, this.scrollButton);
+    this.atBottom = true;
     this.composer = this.host.h('div', { class: 'composer' });
     this.renderMessages();
     this.renderComposer();
     // 抽屜若已開啟，切換 pane 時跟著重新訂閱新 pane；預設關閉則不訂閱。
     if (this.host.terminalMirror.isOpen) this.host.terminalMirror.subscribe(paneId);
-    return [this.messages, this.host.terminalMirror.root, this.composer];
+    return [this.messagesWrap, this.host.terminalMirror.root, this.composer];
+  }
+
+  /** 捲到最底端，並恢復自動跟隨最新訊息。 */
+  private scrollToLatest(): void {
+    if (!this.messages) return;
+    this.atBottom = true;
+    this.messages.scrollTop = this.messages.scrollHeight;
+    this.syncScrollButton();
+  }
+
+  /** 同步「回到最新」按鈕：離開底端才顯示；工作中圖示改成跳舞的點點。 */
+  private syncScrollButton(): void {
+    const messages = this.messages;
+    const button = this.scrollButton;
+    if (!messages || !button) return;
+    const distance = messages.scrollHeight - messages.scrollTop - messages.clientHeight;
+    this.atBottom = distance <= 24;
+    button.hidden = this.atBottom;
+    const agent = this.paneId ? this.host.agent(this.paneId) : undefined;
+    const working = agent?.status === 'working' || agent?.status === 'blocked';
+    button.classList.toggle('working', working);
+    button.title = working ? t("Jump to the latest output") : t("Scroll to latest message");
+    button.setAttribute('aria-label', button.title);
   }
 
   refresh(): void {
@@ -129,7 +173,9 @@ export class ChatView {
     const nodes = this.renderTurns(transcript.messages, agent, working);
     if (working) nodes.push(h('div', { class: 'thinking' }, h('span', { class: 'spinner' }), t("Working…")));
     this.messages.replaceChildren(...nodes);
-    this.messages.scrollTop = this.messages.scrollHeight;
+    // 原本就在底端（或第一次載入）才自動跟隨，使用者往上捲時不打斷閱讀。
+    if (this.atBottom) this.messages.scrollTop = this.messages.scrollHeight;
+    this.syncScrollButton();
   }
 
   /** 依使用者訊息切回合。每回合的工具與中間回覆摺疊成「執行過程」，只保留最終回覆。 */

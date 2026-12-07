@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 新增
+
+- `npm run install:local`：一鍵型別檢查、測試、建置、打包並安裝到 VS Code，完成後自動重新載入視窗（第一次安裝此功能需手動 Reload 一次）。
+- 對話頁新增「回到最新」圓形浮動按鈕：往上捲時出現，agent 工作中圖示改為跳舞的三點動畫，點擊回到最新訊息。
+
 ### 修正
 
 - 修正從 VS Code 檔案總管或作業系統拖曳檔案到對話頁時無反應：dragover 一律 preventDefault，drop 支援 URI 清單、resourceurls、CodeEditors 與純文字路徑。

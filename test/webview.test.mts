@@ -40,6 +40,20 @@ function fixture(language = 'zh-TW', browserLanguage = 'en-US', editorPane?: str
   Object.defineProperty(window.navigator, 'language', { configurable: true, value: browserLanguage });
   document.body.innerHTML = '<div id="app"></div>';
   if (editorPane) document.body.dataset.editorPane = encodeURIComponent(editorPane);
+  // DOM 測試不計算版面；以屬性模擬訊息區的可捲動範圍，驗證「回到最新」按鈕。
+  Object.defineProperty(window.HTMLElement.prototype, 'scrollHeight', {
+    configurable: true,
+    get() { return this.classList?.contains('messages') ? (this.__scrollHeight ?? 1000) : 0; },
+  });
+  Object.defineProperty(window.HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get() { return this.classList?.contains('messages') ? (this.__clientHeight ?? 400) : 0; },
+  });
+  Object.defineProperty(window.HTMLElement.prototype, 'scrollTop', {
+    configurable: true,
+    get() { return this.__scrollTop ?? 0; },
+    set(value) { this.__scrollTop = value; },
+  });
   const sent: any[] = [];
   const paneId = paneIdOverride ?? 'wE:p1';
   const state: any = {
@@ -1055,5 +1069,33 @@ test('工具列只顯示短 pane 位址，完整 ID 留在 title', async () => {
     const heading = f.document.querySelector('.agent-heading')!;
     assert.equal(heading.getAttribute('title'), full);
     assert.equal(heading.querySelector('.agent-id')!.textContent, 't1y');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('訊息區離開底端時顯示回到最底端按鈕；工作時圖示換成跳舞的點點', async () => {
+  const f = fixture();
+  try {
+    const messages = f.document.querySelector<DOMElement>('.messages')!;
+    const button = f.document.querySelector<DOMElement>('.scroll-bottom')!;
+    assert.ok(button, '有回到最底端按鈕');
+    assert.equal(button.hidden, true, '在底端時隱藏');
+
+    (messages as any).__scrollTop = 200;
+    messages.dispatchEvent(new f.window.Event('scroll'));
+    assert.equal(button.hidden, false, '往上捲時顯示');
+
+    f.state.tabs[0].agents[0].status = 'working';
+    f.emit({ type: 'state', state: structuredClone(f.state) });
+    assert.equal(button.classList.contains('working'), true, '工作中顯示跳舞點點');
+
+    f.state.tabs[0].agents[0].status = 'idle';
+    f.emit({ type: 'state', state: structuredClone(f.state) });
+    assert.equal(button.classList.contains('working'), false, '結束後恢復箭頭');
+
+    (messages as any).__scrollTop = 200;
+    messages.dispatchEvent(new f.window.Event('scroll'));
+    button.click();
+    assert.equal((messages as any).__scrollTop, 1000, '點擊後捲到最底端');
+    assert.equal(button.hidden, true, '回到最底端後隱藏');
   } finally { await f.window.happyDOM.close(); }
 });
