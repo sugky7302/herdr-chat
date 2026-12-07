@@ -13,7 +13,7 @@ import { Commands } from './commands';
 import { HerdrError, type HerdrNotice } from './herdr/client';
 import { HerdrRuntime } from './herdr/runtime';
 import { NativeTerminalManager } from './herdr/nativeTerminal';
-import type { AttachStream } from './herdr/attach';
+import { TerminalMirrorSession } from './terminalMirrorSession';
 import { loginShellArgv } from './herdr/executable';
 import type { PaneInfo, Snapshot, WorktreeList } from './herdr/types';
 import { t } from './l10n.ts';
@@ -28,26 +28,18 @@ import {
   toPresetView,
   type AgentPreset,
 } from './presets';
-import type { AgentView, CompletionItem, FromWebview, ProjectState, QueuedView, TabView, ToWebview, Transcript, TranscriptPatchMeta, WorktreeView } from './shared';
+import type { AgentView, CompletionItem, FromWebview, ProjectState, SpaceView, TabView, ToWebview, Transcript, TranscriptPatchMeta, WorktreeView } from './shared';
 import { TranscriptSource } from './transcript/source';
 import { AGENT_CATALOG } from './settings/catalog';
 
 const run = promisify(execFile);
 
-/** 每個 pane 由擴充功能記住的設定。herdr 不保存這些資料。 */
-interface QueuedMessage extends QueuedView {
-  model?: string;
-  effort?: string;
-  target?: QueueTarget;
-  uncertain?: boolean;
-  autoPaused?: boolean;
-}
-
-interface QueueTarget {
+interface TerminalTarget {
   expectedInstance: string;
   expectedSession?: PaneInfo['agent_session'];
 }
 
+/** 每個 pane 由擴充功能記住的設定。herdr 不保存這些資料。 */
 interface PaneMemory {
   presetId: string;
   model?: string;
@@ -57,6 +49,20 @@ interface PaneMemory {
 interface TranscriptSnapshot {
   identity: AgentIdentity;
   transcript: Transcript;
+}
+
+type TranscriptMessage = Extract<ToWebview, { type: 'transcript' | 'transcriptPatch' }>;
+
+interface TranscriptView {
+  listeners: Set<(message: TranscriptMessage) => void>;
+  delivered?: Transcript;
+  identity?: AgentIdentity;
+  revision: number;
+  watcher?: FSWatcher;
+  file?: string;
+  timer?: NodeJS.Timeout;
+  refreshing?: Promise<void>;
+  refreshAgain?: boolean;
 }
 
 function paneIdentity(pane: LivePane): AgentIdentity {
@@ -73,12 +79,12 @@ function sameIdentity(a: AgentIdentity, b: AgentIdentity): boolean {
     && a.session?.kind === b.session?.kind && a.session?.value === b.session?.value;
 }
 
-function queueTarget(pane: PaneInfo | undefined): QueueTarget | undefined {
+function terminalTarget(pane: PaneInfo | undefined): TerminalTarget | undefined {
   if (!pane?.instance_id) return undefined;
   return { expectedInstance: pane.instance_id, expectedSession: pane.agent_session ? { ...pane.agent_session } : undefined };
 }
 
-function sameQueueTarget(a: QueueTarget | undefined, b: QueueTarget | undefined): boolean {
+function sameTerminalTarget(a: TerminalTarget | undefined, b: TerminalTarget | undefined): boolean {
   return Boolean(a && b && a.expectedInstance === b.expectedInstance
     && a.expectedSession?.kind === b.expectedSession?.kind && a.expectedSession?.value === b.expectedSession?.value);
 }
@@ -119,13 +125,7 @@ export class Controller implements vscode.Disposable {
   private worktrees: WorktreeList | null = null;
   private gitRoot: string | null = null;
   private state: ProjectState | null = null;
-  private openPaneId: string | null = null;
-  /** 使用者開啟「終端機畫面」的 pane。 */
-  private screenPanes = new Set<string>();
-  /** 每個 pane 的訊息佇列。agent 回到空閒後依序送出。 */
-  private queues = new Map<string, QueuedMessage[]>();
-  private delivering = new Map<string, number>();
-  private nextQueueId = 1;
+  private readonly delivering = new Set<string>();
   private readonly commands: Commands;
   private refreshTimer: NodeJS.Timeout | undefined;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -138,36 +138,11 @@ export class Controller implements vscode.Disposable {
   private collaborationError: string | undefined;
   private readonly memoryClient: ClaudeMemClient;
   private readonly transcriptSnapshots = new Map<string, TranscriptSnapshot>();
-  /** 最後實際送達 webview 的 transcript 快照，作為後續 transcriptPatch 的唯一基準。 */
-  private readonly deliveredTranscripts = new Map<string, Transcript>();
-  private readonly transcriptInitialized = new Set<string>();
-  private readonly transcriptRevision = new Map<string, number>();
-  private transcriptWatcher: FSWatcher | null = null;
-  private watchedFile: string | null = null;
-  private watchTimer: NodeJS.Timeout | undefined;
-  private pushingTranscript: Promise<void> | null = null;
-  private pushTranscriptAgain = false;
-  private pushTranscriptForceFull = false;
+  private readonly transcriptViews = new Map<string, TranscriptView>();
   private readonly checkpointTimes = new Map<string, number>();
   private readonly checkpointing = new Set<string>();
   private readonly nativeTerminals: NativeTerminalManager;
-  /** webview 目前想顯示的 pane 終端機（抽屜開啟時非 null）。 */
-  private terminalSubscribed: string | null = null;
-  /** 目前活著的 attach 串流（單一 xterm 抽屜全域複用）。 */
-  private terminalStream: {
-    paneId: string;
-    stream: AttachStream;
-    seq: number;
-    pendingBytes: Map<number, number>;
-    identity: AgentIdentity;
-    /** 每次 subscribe/模式切換 +1；晚到舊附接的 generation 不符會被丟棄。 */
-    generation: number;
-    mode: 'readonly' | 'interactive';
-    /** 已連續 ack 到的 seq（背壓連續清除）。 */
-    ackedSeq: number;
-  } | null = null;
-  private terminalGeneration = 0;
-  private terminalReattachTimer: NodeJS.Timeout | undefined;
+  private readonly terminalMirrors = new Set<TerminalMirrorSession>();
 
   constructor(
     private readonly memento: vscode.Memento,
@@ -207,7 +182,7 @@ export class Controller implements vscode.Disposable {
           if (!pane?.agent_session || !pane.instance_id || (expected && !sameIdentity(expected, paneIdentity(pane)))) {
             throw new Error(t("The agent session could not be verified."));
           }
-          await this.client.interrupt(paneId, queueTarget(pane));
+          await this.client.interrupt(paneId, terminalTarget(pane));
         },
         captureCheckpoint: (task) => this.captureCheckpoint(task),
         publish: (tasks) => this.publishCollaboration(tasks),
@@ -250,12 +225,12 @@ export class Controller implements vscode.Disposable {
   dispose(): Promise<void> {
     if (this.disposal) return this.disposal;
     clearTimeout(this.refreshTimer);
-    clearTimeout(this.watchTimer);
-    clearTimeout(this.terminalReattachTimer);
     clearInterval(this.pollTimer);
-    this.stopTranscriptWatcher();
+    for (const view of this.transcriptViews.values()) this.stopTranscriptWatcher(view);
+    this.transcriptViews.clear();
     this.transcripts?.clear?.();
-    this.teardownTerminalStream();
+    for (const mirror of this.terminalMirrors) mirror.release();
+    this.terminalMirrors.clear();
     this.nativeTerminals?.dispose();
     this.events.dispose();
     this.client.dispose();
@@ -290,7 +265,11 @@ export class Controller implements vscode.Disposable {
   clearCommandCache(): void { this.commands.clearDiskCache(); }
 
   /** 把模型與 effort 存成這個專案的預設值（寫入工作區設定）。 */
-  async saveProjectDefault(presetId: string, model?: string, effort?: string): Promise<void> {
+  async saveProjectDefault(presetId: string, model?: string, effort?: string, tabId?: string | null, spaceId?: string): Promise<void> {
+    const checkout = this.launchCheckout(tabId, spaceId);
+    if (!this.checkoutPaths().some((root) => samePath(root, checkout))) {
+      throw new Error(t("Project defaults can only be saved for the Git project open in VS Code."));
+    }
     const settings = this.projectConfig();
     const current = { ...(settings.get<Record<string, { model?: string; effort?: string }>>('agentDefaults') ?? {}) };
     const entry: { model?: string; effort?: string } = {};
@@ -305,77 +284,82 @@ export class Controller implements vscode.Disposable {
     await settings.update('agentDefaults', current, target);
   }
 
-  setOpenPane(paneId: string | null): void {
-    const changed = this.openPaneId !== paneId;
-    this.openPaneId = paneId;
-    if (!paneId) {
-      this.stopTranscriptWatcher();
-      return;
+  observeTranscript(paneId: string, post: (message: TranscriptMessage) => void): () => void {
+    let view = this.transcriptViews.get(paneId);
+    if (!view) {
+      view = { listeners: new Set(), revision: 0 };
+      this.transcriptViews.set(paneId, view);
     }
-    if (changed) {
-      this.stopTranscriptWatcher();
-      this.transcriptInitialized?.delete(paneId);
-      this.deliveredTranscripts?.delete(paneId);
-    }
-    void this.pushTranscript(true);
+    const current = view;
+    current.listeners.add(post);
+    if (current.delivered) post({ type: 'transcript', transcript: current.delivered, revision: current.revision });
+    if (!current.refreshing) void this.pushTranscript(paneId);
+    return () => {
+      if (!current.listeners.delete(post) || current.listeners.size) return;
+      this.stopTranscriptWatcher(current);
+      this.transcriptViews.delete(paneId);
+    };
+  }
+
+  createTerminalMirror(post: (message: ToWebview) => void): { session: TerminalMirrorSession; dispose(): void } {
+    const session = new TerminalMirrorSession(this.client, post);
+    this.terminalMirrors.add(session);
+    return {
+      session,
+      dispose: () => {
+        session.release();
+        this.terminalMirrors.delete(session);
+      },
+    };
   }
 
   private onHerdrEvent(notice?: HerdrNotice): void {
-    const openPane = this.openPaneId ? this.pane(this.openPaneId) : undefined;
     const address = noticeTerminalAddress(notice);
-    if (openPane && address && address === openPane.terminal_id && this.transcriptInitialized?.has(openPane.pane_id)) {
-      this.scheduleTranscriptDelta(WATCH_DEBOUNCE_MS);
-    }
-    // 終端機 restarted（keep 後新 shell）：若抽屜訂閱的是它，重開 attach 串流。
-    if (notice?.method === 'event' && noticeEventType(notice) === 'restarted' && address) {
-      const subscribedPane = this.terminalSubscribed ? this.pane(this.terminalSubscribed) : undefined;
-      if (subscribedPane && address === subscribedPane.terminal_id) {
-        this.teardownTerminalStream();
-        this.scheduleTerminalReattach(subscribedPane.pane_id);
+    if (address) {
+      for (const [paneId, view] of this.transcriptViews) {
+        if (this.pane(paneId)?.terminal_id === address) this.scheduleTranscriptDelta(paneId, view);
+      }
+      if (notice?.method === 'event' && noticeEventType(notice) === 'restarted') {
+        for (const pane of this.snapshot?.panes ?? []) {
+          if (pane.terminal_id === address) {
+            for (const mirror of this.terminalMirrors) mirror.restart(pane.pane_id);
+          }
+        }
       }
     }
     this.scheduleRefresh(150);
   }
 
-  private scheduleTranscriptDelta(delay: number): void {
-    clearTimeout(this.watchTimer);
-    this.watchTimer = setTimeout(() => {
-      if (this.openPaneId) void this.pushTranscript(false).catch(() => undefined);
-    }, delay);
+  private scheduleTranscriptDelta(paneId: string, view: TranscriptView): void {
+    clearTimeout(view.timer);
+    view.timer = setTimeout(() => void this.pushTranscript(paneId), WATCH_DEBOUNCE_MS);
   }
 
-  private stopTranscriptWatcher(): void {
-    clearTimeout(this.watchTimer);
-    this.watchTimer = undefined;
-    if (this.transcriptWatcher) {
-      try { this.transcriptWatcher.close(); } catch { /* ignore */ }
-      this.transcriptWatcher = null;
-    }
-    this.watchedFile = null;
+  private stopTranscriptWatcher(view: TranscriptView): void {
+    clearTimeout(view.timer);
+    view.watcher?.close();
+    view.watcher = undefined;
+    view.file = undefined;
   }
 
-  private syncTranscriptWatcher(paneId: string): void {
+  private syncTranscriptWatcher(paneId: string, view: TranscriptView): void {
     const file = this.transcripts?.activeFile?.(paneId);
-    if (!file || this.openPaneId !== paneId) {
-      this.stopTranscriptWatcher();
-      return;
-    }
-    if (file === this.watchedFile && this.transcriptWatcher) return;
-    this.stopTranscriptWatcher();
+    if (file === view.file) return;
+    this.stopTranscriptWatcher(view);
+    if (!file) return;
     try {
       const watcher = watchFile(file, { persistent: false }, (eventType) => {
-        if (this.openPaneId !== paneId) {
-          this.stopTranscriptWatcher();
-          return;
-        }
-        if (eventType === 'rename') this.stopTranscriptWatcher();
-        this.scheduleTranscriptDelta(WATCH_DEBOUNCE_MS);
+        if (this.transcriptViews.get(paneId) !== view || view.watcher !== watcher) return;
+        if (eventType === 'rename') this.stopTranscriptWatcher(view);
+        this.scheduleTranscriptDelta(paneId, view);
       });
-      watcher.on('error', () => this.stopTranscriptWatcher());
-      this.transcriptWatcher = watcher;
-      this.watchedFile = file;
+      watcher.on('error', () => {
+        if (view.watcher === watcher) this.stopTranscriptWatcher(view);
+      });
+      view.watcher = watcher;
+      view.file = file;
     } catch {
-      this.stopTranscriptWatcher();
+      // 週期更新會再嘗試讀取檔案。
     }
   }
 
@@ -409,6 +393,7 @@ export class Controller implements vscode.Disposable {
       worktrees: [],
       workspaceId: null,
       workspaceLabel: null,
+      spaces: [],
       tabs: [],
       presets: presets.map((preset) => ({ ...toPresetView(preset), canAutomate: supportsCollaboration(preset.kind) })),
       claudeMemEnabled: this.claudeMemEnabled(),
@@ -416,21 +401,16 @@ export class Controller implements vscode.Disposable {
     try {
       this.gitRoot ??= await findGitRoot();
       this.worktrees = this.gitRoot ? await this.client.worktrees(this.gitRoot).catch(() => null) : null;
-      if (!this.gitRoot) {
-        this.snapshot = await this.client.snapshot([]);
-        this.publish({ ...base, connected: true, error: t("No Git project is open in this VS Code window.") });
-        return;
-      }
-      base.repoName = this.worktrees?.source.repo_name ?? path.basename(this.gitRoot);
+      if (this.gitRoot) base.repoName = this.worktrees?.source.repo_name ?? path.basename(this.gitRoot);
       base.repoRoot = this.worktrees?.source.repo_root ?? this.gitRoot;
-      const selected = this.selectedWorktreePath();
+      const selected = this.gitRoot ? this.selectedWorktreePath() : null;
       const worktrees: WorktreeView[] = (this.worktrees?.worktrees ?? [])
         .filter((tree) => !tree.is_bare && !tree.is_prunable)
         .map((tree) => ({
           path: tree.path,
           branch: tree.branch ?? (tree.is_detached ? t("(detached) {0}", shortPath(tree.path)) : path.basename(tree.path)),
           workspaceId: null,
-          current: samePath(tree.path, selected),
+          current: Boolean(selected && samePath(tree.path, selected)),
         }));
       base.worktrees = worktrees;
       this.snapshot = await this.client.snapshot(this.checkoutPaths());
@@ -439,20 +419,21 @@ export class Controller implements vscode.Disposable {
         const desktopWorkspace = this.snapshot.workspaces.find((workspace) => workspace.desktop && workspace.cwd && samePath(workspace.cwd, tree.path));
         tree.workspaceId = desktopWorkspace?.workspace_id ?? null;
       }
-      const workspaceId = this.workspaceByCwd(selected);
+      const workspaceId = selected ? this.workspaceByCwd(selected) : null;
       const workspace = this.snapshot.workspaces.find((item) => item.workspace_id === workspaceId);
       const state: ProjectState = {
         ...base,
         workspaceId: workspace ? workspace.workspace_id : null,
         workspaceLabel: workspace?.label ?? null,
-        canCreateDesktopSpace: this.client.diagnostics.desktopVerified && !workspace?.desktop,
-        tabs: workspace ? this.buildTabs(workspace.workspace_id, presets) : [],
+        canCreateDesktopSpace: Boolean(selected && this.client.diagnostics.desktopVerified && !workspace?.desktop),
+        spaces: this.buildSpaces(),
+        tabs: this.buildTabs(presets),
       };
       this.publish(state);
       await this.collaborationReady;
       if (!this.collaborationError && this.snapshot) {
         const liveTabs = new Map(this.snapshot.tabs.map((tab) => [tab.tab_id, tab]));
-        for (const task of this.collaboration.getTasks().filter((item) => samePath(item.repositoryRoot, this.gitRoot!))) {
+        for (const task of this.collaboration.getTasks()) {
           const label = liveTabs.get(task.tabId)?.label;
           if (task.status !== 'archived' && label && label !== task.title) {
             await this.collaboration.updateTaskTitle(task.id, label).catch(() => undefined);
@@ -461,8 +442,7 @@ export class Controller implements vscode.Disposable {
         this.publishCollaboration();
         this.scheduleCheckpoints();
       }
-      this.drainQueues();
-      if (this.openPaneId) await this.pushTranscript().catch(() => undefined);
+      await Promise.all([...this.transcriptViews.keys()].map((paneId) => this.pushTranscript(paneId)));
     } catch (error) {
       this.snapshot = null;
       this.publish({ ...base, connected: false, error: describe(error) });
@@ -479,7 +459,7 @@ export class Controller implements vscode.Disposable {
   private publishCollaboration(tasks = this.collaboration.getTasks()): void {
     this.post({
       type: 'collaborationState',
-      tasks: tasks.filter((task) => this.gitRoot && samePath(task.repositoryRoot, this.gitRoot)).map((task) => this.historyView(task)),
+      tasks: tasks.map((task) => this.historyView(task)),
     });
   }
 
@@ -497,29 +477,28 @@ export class Controller implements vscode.Disposable {
   /** Bind every action before its first await; selecting another worktree cannot retarget it. */
   async openTask(tabId: string): Promise<CollaborationTask> {
     const tab = this.state?.tabs.find((item) => item.tabId === tabId);
-    const repositoryRoot = this.gitRoot;
     const workspaceId = this.snapshot?.tabs.find((item) => item.tab_id === tabId)?.workspace_id ?? (tab ? this.state?.workspaceId : undefined);
-    const checkoutPath = repositoryRoot ? (
-      this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === workspaceId)?.cwd
+    const checkoutPath = this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === workspaceId)?.cwd
       ?? this.worktrees?.worktrees.find((tree) => workspaceId && tree.open_workspace_id === workspaceId)?.path
       ?? this.state?.worktrees.find((tree) => workspaceId && tree.workspaceId === workspaceId)?.path
-      ?? this.state?.worktrees.find((tree) => tree.current)?.path
-      ?? this.selectedWorktreePath()
-    ) : undefined;
+      ?? (tab && this.gitRoot ? this.selectedWorktreePath() : undefined);
+    const projectRoot = checkoutPath && this.checkoutPaths().some((root) => samePath(root, checkoutPath))
+      ? this.worktrees?.source?.repo_root ?? this.gitRoot : null;
     await this.collaborationReady;
     if (this.collaborationError) throw new Error(t("Collaboration history could not be started: {0}", this.collaborationError));
     const existing = this.collaboration.getTaskForTab(tabId)
       ?? this.collaboration.getTasks().find((task) => task.tabId === tabId && task.status === 'archived');
     if (existing) {
-      if (!repositoryRoot || !samePath(existing.repositoryRoot, repositoryRoot)) throw new Error(t("This task does not belong to the current project."));
       this.publishCollaboration();
       if (tab && existing.status !== 'archived' && existing.title !== tab.label) return this.collaboration.updateTaskTitle(existing.id, tab.label);
       return this.historyView(existing);
     }
-    if (!tab || !repositoryRoot || !checkoutPath) throw new Error(t("The current task could not be found. Refresh and try again."));
+    if (!tab || !checkoutPath) throw new Error(t("The current task could not be found. Refresh and try again."));
     const agents = tab.agents.filter((agent) => agent.status !== 'shell' && agent.kind);
     const planner = agents.find((agent) => agent.presetId === 'claude') ?? agents[0];
     if (!planner) throw new Error(t("Start an agent in this task first."));
+    const repositoryRoot = projectRoot ?? await this.client.worktrees(checkoutPath)
+      .then((list) => list.source.repo_root, () => checkoutPath);
     return this.collaboration.ensureTask({ tabId, title: tab.label, repositoryRoot, checkoutPath, plannerPaneId: planner.paneId });
   }
 
@@ -634,7 +613,7 @@ export class Controller implements vscode.Disposable {
 
   /**
    * 共用寫入閘：協作唯讀 + 原生終端機反向互斥。
-   * 原生終端機佔用該 pane 時，側邊欄的 send/queue/確認/中斷一律拒絕，
+   * 原生終端機佔用該 pane 時，側邊欄的送出、確認與中斷一律拒絕，
    * 避免兩個 client 同時操作同一回合。
    */
   private assertWritable(paneId: string, options: { requireNoNative?: boolean } = {}): void {
@@ -647,12 +626,6 @@ export class Controller implements vscode.Disposable {
     }
   }
 
-  private refreshQueueCheckpoint(paneId: string): void {
-    const pane = this.pane(paneId);
-    const task = pane && this.collaboration?.getTaskForTab?.(pane.tab_id);
-    if (task && this.collaboration.prepareCheckpoint) void this.collaboration.prepareCheckpoint(task.id).catch(() => undefined);
-  }
-
   private async recordDeliveredMessage(taskId: string | undefined, paneId: string, text: string): Promise<void> {
     if (!taskId || !text.trim()) return;
     try { await this.collaboration.recordUserMessage(taskId, paneId, text); }
@@ -663,7 +636,7 @@ export class Controller implements vscode.Disposable {
   private scheduleCheckpoints(): void {
     const now = Date.now();
     for (const task of this.collaboration.getTasks()) {
-      if (!this.gitRoot || !samePath(task.repositoryRoot, this.gitRoot) || task.status !== 'active') continue;
+      if (task.status !== 'active') continue;
       if (!this.snapshot?.tabs.some((tab) => tab.tab_id === task.tabId)) continue;
       if (this.checkpointing.has(task.id) || now - (this.checkpointTimes.get(task.id) ?? 0) < 30_000) continue;
       this.checkpointTimes.set(task.id, now);
@@ -699,8 +672,6 @@ export class Controller implements vscode.Disposable {
         if (firstUser) lines.push(`Earliest available user request: ${firstUser.text.slice(0, 8000)}`);
         for (const message of transcript.messages.slice(-24)) lines.push(`[${message.role}${message.tool ? `:${message.tool}` : ''}] ${message.text.slice(0, 4000)}`);
       } else lines.push('The native conversation is unavailable. Refer to the saved goal, delegations, and reports.');
-      const queue = sameSession ? this.queues.get(participant.paneId) ?? [] : [];
-      if (queue.length) lines.push('Queued user requests (not sent yet):', ...queue.map((item) => item.text));
     }
     if (task.memoryReferences.length) lines.push('\n## Memories saved for this task', ...task.memoryReferences.map((memory) => `${isLocalMemoryId(memory.id) ? 'Local memory' : 'Claude-mem'} #${memory.id} ${memory.title ?? ''}\n${memory.text ?? '(saved content unavailable)'}`));
     const text = lines.join('\n');
@@ -720,7 +691,9 @@ export class Controller implements vscode.Disposable {
       ?? live.find((pane) => pane.tab_id === tabId);
     if (!anchor) throw new Error(t("The original task tab is closed. A collaborator cannot be created in a different tab."));
     const chosenModel = model || preset.defaultModel, chosenEffort = effort || preset.defaultEffort;
-    const paneId = await this.launchPreset(preset, task.checkoutPath, tabId, chosenModel, chosenEffort);
+    const checkout = this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === anchor.workspace_id)?.cwd
+      ?? task.checkoutPath;
+    const paneId = await this.launchPreset(preset, checkout, tabId, chosenModel, chosenEffort);
     await this.rememberPane(paneId, { presetId, model: chosenModel, effort: chosenEffort });
     this.scheduleRefresh(0);
     return paneId;
@@ -742,12 +715,25 @@ export class Controller implements vscode.Disposable {
     return this.snapshot?.workspaces.find((workspace) => workspace.cwd && samePath(workspace.cwd, root))?.workspace_id ?? null;
   }
 
-  private buildTabs(workspaceId: string, presets: AgentPreset[]): TabView[] {
+  private buildSpaces(): SpaceView[] {
+    const snapshot = this.snapshot!;
+    const projectCheckouts = this.checkoutPaths();
+    const workspacePaths = new Map(snapshot.workspaces.map((workspace) => [workspace.workspace_id, workspace.cwd]));
+    return snapshot.spaces.flatMap((space) => {
+      const cwd = workspacePaths.get(space.workspace_id);
+      if (!cwd) return [];
+      return [{
+        id: space.space_id, label: space.label, cwd, focused: space.focused,
+        desktop: Boolean(space.desktop_id), projectWorktree: projectCheckouts.some((root) => samePath(root, cwd)),
+      }];
+    });
+  }
+
+  private buildTabs(presets: AgentPreset[]): TabView[] {
     const snapshot = this.snapshot!;
     const memory = this.paneMemory();
     const agentsByPane = new Map(snapshot.agents.map((agent) => [agent.pane_id, agent]));
     return snapshot.tabs
-      .filter((tab) => tab.workspace_id === workspaceId)
       .sort((a, b) => a.number - b.number)
       .map((tab) => {
         const agents: AgentView[] = snapshot.panes
@@ -771,6 +757,7 @@ export class Controller implements vscode.Disposable {
           });
         return {
           tabId: tab.tab_id,
+          spaceId: tab.space_id ?? tab.workspace_id,
           label: tab.label,
           number: tab.number,
           focused: tab.focused,
@@ -798,50 +785,40 @@ export class Controller implements vscode.Disposable {
     return pane ? { ...pane, ...agent } : agent;
   }
 
-  private async pushTranscript(forceFull = false): Promise<void> {
-    if (this.pushingTranscript) {
-      this.pushTranscriptAgain = true;
-      if (forceFull) this.pushTranscriptForceFull = true;
-      return this.pushingTranscript.then(() => this.pushingTranscript ?? undefined);
+  private async pushTranscript(paneId: string): Promise<void> {
+    const view = this.transcriptViews.get(paneId);
+    if (!view) return;
+    if (view.refreshing) {
+      view.refreshAgain = true;
+      return view.refreshing;
     }
-    this.pushingTranscript = this.doPushTranscript(forceFull).finally(() => {
-      this.pushingTranscript = null;
-      if (this.pushTranscriptAgain) {
-        const nextFull = this.pushTranscriptForceFull;
-        this.pushTranscriptAgain = false;
-        this.pushTranscriptForceFull = false;
-        void this.pushTranscript(nextFull);
-      }
-    });
-    return this.pushingTranscript;
+    view.refreshing = this.doPushTranscript(paneId, view)
+      .catch(() => undefined)
+      .finally(() => {
+        view.refreshing = undefined;
+        if (view.refreshAgain && this.transcriptViews.get(paneId) === view) {
+          view.refreshAgain = false;
+          void this.pushTranscript(paneId);
+        }
+      });
+    return view.refreshing;
   }
 
-  private async readScreenMeta(pane: PaneInfo): Promise<Pick<Transcript, 'dialog' | 'dialogTitle' | 'dialogQuestion' | 'screen'>> {
+  private async readScreenMeta(pane: PaneInfo): Promise<Pick<Transcript, 'dialog' | 'dialogTitle' | 'dialogQuestion'>> {
     const paneId = pane.pane_id;
     // herdr 不一定把確認畫面回報為 blocked（例如信任資料夾畫面是 unknown 或 idle），
     // 所以只要 pane 有 agent 就讀取畫面，偵測到選項時顯示按鈕。
-    if (!pane.agent && !this.screenPanes.has(paneId)) return {};
+    if (!pane.agent) return {};
     const screen = await this.readScreen(paneId).catch(() => undefined);
-    const prompt = screen && pane.agent ? parsePrompt(screen) : { options: [] };
+    const prompt = screen ? parsePrompt(screen) : { options: [] };
     const dialog = prompt.options;
-    const result: Pick<Transcript, 'dialog' | 'dialogTitle' | 'dialogQuestion' | 'screen'> = {};
+    const result: Pick<Transcript, 'dialog' | 'dialogTitle' | 'dialogQuestion'> = {};
     if (dialog.length) {
       result.dialog = dialog;
       result.dialogTitle = prompt.title;
       result.dialogQuestion = prompt.question;
     }
-    if (this.screenPanes.has(paneId) || dialog.length || pane.agent_status === 'blocked') {
-      result.screen = screen;
-    }
     return result;
-  }
-
-  private buildQueueView(pane: PaneInfo): QueuedView[] {
-    const target = queueTarget(pane);
-    return (this.queues.get(pane.pane_id) ?? []).map((item) => ({
-      id: item.id, text: item.text, attachments: item.attachments,
-      delivery: item.uncertain ? 'uncertain' : item.autoPaused || !sameQueueTarget(item.target, target) ? 'paused' : undefined,
-    }));
   }
 
   private registerTranscriptParticipant(pane: PaneInfo): void {
@@ -851,28 +828,16 @@ export class Controller implements vscode.Disposable {
     }
   }
 
-  private async doPushTranscript(forceFull: boolean): Promise<void> {
-    const paneId = this.openPaneId;
-    if (!paneId) return;
+  private async doPushTranscript(paneId: string, view: TranscriptView): Promise<void> {
     const pane = this.pane(paneId);
     if (!pane) {
-      this.transcriptInitialized?.delete(paneId);
-      this.deliveredTranscripts?.delete(paneId);
-      this.stopTranscriptWatcher();
-      this.post({
-        type: 'transcript',
-        transcript: { paneId, source: 'terminal', messages: [{ id: `notice:${paneId}:closed`, role: 'notice', text: t("This pane is closed.") }] },
-      });
+      this.stopTranscriptWatcher(view);
+      view.delivered = undefined;
       return;
     }
 
-    const delivered = this.deliveredTranscripts?.get(paneId) ?? this.transcriptSnapshots.get(paneId)?.transcript;
-    const canDelta = !forceFull
-      && Boolean(this.transcriptInitialized?.has(paneId))
-      && Boolean(delivered)
-      && typeof this.transcripts?.readDelta === 'function';
-
-    if (!canDelta) {
+    const prev = view.delivered;
+    if (!prev || !view.identity || !sameIdentity(view.identity, paneIdentity(pane)) || typeof this.transcripts.readDelta !== 'function') {
       let transcript: Transcript;
       try {
         transcript = typeof this.transcripts.readStreamSnapshot === 'function'
@@ -881,16 +846,15 @@ export class Controller implements vscode.Disposable {
       } catch (error) {
         transcript = { paneId, source: 'terminal', messages: [{ id: `notice:${paneId}:error`, role: 'notice', text: describe(error) }] };
       }
-      await this.publishFullTranscript(pane, transcript);
+      await this.publishFullTranscript(pane, view, transcript);
       return;
     }
 
-    const prev = delivered!;
     let delta;
     try {
       delta = await this.transcripts.readDelta(pane, prev);
     } catch (error) {
-      await this.publishFullTranscript(pane, {
+      await this.publishFullTranscript(pane, view, {
         paneId,
         source: 'terminal',
         messages: [{ id: `notice:${paneId}:error`, role: 'notice', text: describe(error) }],
@@ -899,13 +863,12 @@ export class Controller implements vscode.Disposable {
     }
 
     if (delta.kind === 'reset') {
-      await this.publishFullTranscript(pane, delta.transcript);
+      await this.publishFullTranscript(pane, view, delta.transcript);
       return;
     }
 
     const memory = this.paneMemory()[paneId];
     const screenMeta = await this.readScreenMeta(pane);
-    const queue = this.buildQueueView(pane);
 
     const nextModel = (delta.kind === 'patch' && delta.meta && 'model' in delta.meta ? delta.meta.model : prev.model) ?? memory?.model;
     const nextEffort = (delta.kind === 'patch' && delta.meta && 'effort' in delta.meta ? delta.meta.effort : prev.effort) ?? memory?.effort;
@@ -916,7 +879,6 @@ export class Controller implements vscode.Disposable {
     if (nextModel !== prev.model) { meta.model = nextModel ?? null; hasMeta = true; }
     if (nextEffort !== prev.effort) { meta.effort = nextEffort ?? null; hasMeta = true; }
     if (!sameJson(nextUsage, prev.usage)) { meta.usage = nextUsage ?? null; hasMeta = true; }
-    if (!sameJson(queue, prev.queue)) { meta.queue = queue; hasMeta = true; }
     if (!sameJson(screenMeta.dialog ?? [], prev.dialog ?? [])) {
       meta.dialog = screenMeta.dialog?.length ? screenMeta.dialog : null;
       meta.dialogTitle = screenMeta.dialogTitle ?? null;
@@ -927,11 +889,7 @@ export class Controller implements vscode.Disposable {
       meta.dialogQuestion = screenMeta.dialogQuestion ?? null;
       hasMeta = true;
     }
-    if (screenMeta.screen !== prev.screen) {
-      meta.screen = screenMeta.screen ?? null;
-      hasMeta = true;
-    }
-
+    if (this.transcriptViews.get(paneId) !== view) return;
     const append = delta.kind === 'patch' ? delta.append : undefined;
     const updateLast = delta.kind === 'patch' ? delta.updateLast : undefined;
 
@@ -948,22 +906,18 @@ export class Controller implements vscode.Disposable {
       model: nextModel,
       effort: nextEffort,
       usage: nextUsage,
-      queue,
       dialog: screenMeta.dialog,
       dialogTitle: screenMeta.dialogTitle,
       dialogQuestion: screenMeta.dialogQuestion,
-      screen: screenMeta.screen,
     };
     this.transcriptSnapshots.set(paneId, { identity: paneIdentity(pane), transcript: nextTranscript });
     this.registerTranscriptParticipant(pane);
-    this.syncTranscriptWatcher(paneId);
+    this.syncTranscriptWatcher(paneId, view);
 
     if (!append?.length && !updateLast && !hasMeta) return;
-    if (this.openPaneId !== paneId) return;
-    const revision = (this.transcriptRevision?.get(paneId) ?? 0) + 1;
-    this.transcriptRevision?.set(paneId, revision);
-    this.deliveredTranscripts?.set(paneId, nextTranscript);
-    this.post({
+    view.delivered = nextTranscript;
+    const revision = ++view.revision;
+    for (const post of view.listeners) post({
       type: 'transcriptPatch',
       paneId,
       revision,
@@ -973,7 +927,7 @@ export class Controller implements vscode.Disposable {
     });
   }
 
-  private async publishFullTranscript(pane: PaneInfo, transcript: Transcript): Promise<void> {
+  private async publishFullTranscript(pane: PaneInfo, view: TranscriptView, transcript: Transcript): Promise<void> {
     const paneId = pane.pane_id;
     const memory = this.paneMemory()[paneId];
     transcript.model ??= memory?.model;
@@ -984,24 +938,17 @@ export class Controller implements vscode.Disposable {
       transcript.dialogTitle = screenMeta.dialogTitle;
       transcript.dialogQuestion = screenMeta.dialogQuestion;
     }
-    if (screenMeta.screen !== undefined) transcript.screen = screenMeta.screen;
-    transcript.queue = this.buildQueueView(pane);
+    if (this.transcriptViews.get(paneId) !== view) return;
     this.transcriptSnapshots.set(paneId, { identity: paneIdentity(pane), transcript });
     this.registerTranscriptParticipant(pane);
-    this.syncTranscriptWatcher(paneId);
-    if (this.openPaneId === paneId) {
-      this.transcriptInitialized?.add(paneId);
-      this.transcriptRevision?.set(paneId, 0);
-      this.deliveredTranscripts?.set(paneId, transcript);
-      this.post({ type: 'transcript', transcript });
-    }
+    this.syncTranscriptWatcher(paneId, view);
+    view.delivered = transcript;
+    view.identity = paneIdentity(pane);
+    view.revision = 0;
+    for (const post of view.listeners) post({ type: 'transcript', transcript, revision: 0 });
   }
 
   // ---------- 使用者動作 ----------
-
-  async focusTab(tabId: string): Promise<void> {
-    if (this.snapshot?.desktop_tab_ids?.includes(tabId)) await this.client.focusTab(tabId);
-  }
 
   async focusPane(paneId: string): Promise<void> {
     await this.client.focusPane(paneId);
@@ -1029,8 +976,8 @@ export class Controller implements vscode.Disposable {
     await this.refresh();
   }
 
-  async newTab(): Promise<void> {
-    await this.client.launch({ cwd: this.launchCheckout(), label: t("New conversation") });
+  async newTab(spaceId: string): Promise<void> {
+    await this.client.launch({ cwd: this.spaceCheckout(spaceId), spaceId, label: t("New conversation") });
     await this.refresh();
   }
 
@@ -1039,9 +986,9 @@ export class Controller implements vscode.Disposable {
    * 有 tabId 時，在該 tab 新增終端機。否則建立新 tab。
    * 回傳新 agent 所在的 pane。
    */
-  async newAgent(presetId: string, tabId: string | null, model?: string, effort?: string): Promise<string> {
+  async newAgent(presetId: string, tabId: string | null, model?: string, effort?: string, spaceId?: string): Promise<string> {
     if (presetId === SHELL_PRESET) {
-      const paneId = await this.client.launch({ cwd: this.launchCheckout(tabId), tabId: tabId ?? undefined, label: t("Terminal") });
+      const paneId = await this.client.launch({ cwd: this.launchCheckout(tabId, spaceId), tabId: tabId ?? undefined, spaceId, label: t("Terminal") });
       await this.refresh();
       return paneId;
     }
@@ -1050,14 +997,14 @@ export class Controller implements vscode.Disposable {
     if (preset.enabled === false) throw new Error(t('Agent preset {0} is disabled. Enable it in Settings before starting a new agent.', preset.label));
     model ||= preset.defaultModel;
     effort ||= preset.defaultEffort;
-    const paneId = await this.launchPreset(preset, this.launchCheckout(tabId), tabId, model, effort);
+    const paneId = await this.launchPreset(preset, this.launchCheckout(tabId, spaceId), tabId, model, effort, spaceId);
     await this.rememberPane(paneId, { presetId: preset.id, model, effort });
     await this.refresh();
     return paneId;
   }
 
-  private async launchPreset(preset: AgentPreset, cwd: string, tabId: string | null, model?: string, effort?: string): Promise<string> {
-    const location = { cwd, tabId: tabId ?? undefined, label: preset.label };
+  private async launchPreset(preset: AgentPreset, cwd: string, tabId: string | null, model?: string, effort?: string, spaceId?: string): Promise<string> {
+    const location = { cwd, tabId: tabId ?? undefined, spaceId, label: preset.label };
     if (preset.command) {
       return this.client.launch({ ...location, line: buildShellCommand(preset, model, effort) });
     }
@@ -1082,77 +1029,34 @@ export class Controller implements vscode.Disposable {
   async send(
     paneId: string,
     text: string,
-    options: { model?: string; effort?: string; attachments?: string[]; mode?: 'queue' | 'now' } = {},
+    options: { model?: string; effort?: string; attachments?: string[] } = {},
   ): Promise<void> {
     const pane = this.pane(paneId);
-    if (!pane) throw new Error(t("This pane is closed."));
+    if (!pane) throw new Error(t('This pane is closed.'));
     this.assertWritable(paneId);
-    // Pending/edited/cancelled messages remain queue state; only delivered text becomes a user request.
-    await this.openTask(pane.tab_id).catch(() => undefined);
-    this.assertWritable(paneId);
-    const message: QueuedMessage = {
-      id: this.nextQueueId++,
-      text,
-      attachments: options.attachments ?? [],
-      model: options.model,
-      effort: options.effort,
-      target: queueTarget(pane),
-    };
-    const queue = this.queues.get(paneId) ?? [];
-    const mustWait = queue.length > 0 || (!pane.shell && pane.agent_status !== 'idle') || !message.target;
-    this.queues.set(paneId, [...queue, message]);
-    if (this.delivering.has(paneId) || (options.mode !== 'now' && mustWait)) {
-      this.refreshQueueCheckpoint(paneId);
-      await this.pushTranscript();
-      return;
+    const target = terminalTarget(pane);
+    if (!target) throw new Error(t('The agent session could not be verified.'));
+    if (this.delivering.has(paneId)) throw new Error(t('A message is already being sent to this terminal.'));
+    if ((options.model || options.effort) && !pane.shell && !['idle', 'done'].includes(pane.agent_status ?? '')) {
+      throw new Error(t('The model or effort cannot be changed while the agent is working. Wait for it to finish.'));
     }
-    if (options.mode === 'now' && (message.model || message.effort) && !['idle', 'done'].includes(pane.agent_status ?? '')) {
-      await this.pushTranscript();
-      throw new Error(t("The model or effort cannot be changed while the agent is working. Wait for it to finish, or queue the message."));
-    }
-    await this.deliverQueued(paneId, message, options.mode !== 'now' && !pane.shell);
-  }
-
-  /** 修改尚未送出的訊息，保留原本的順序、附件與模型設定。 */
-  async updateQueued(paneId: string, id: number, text: string): Promise<void> {
-    if (this.delivering.get(paneId) === id) throw new Error(t("A message is already being sent to this terminal."));
-    const item = this.queues.get(paneId)?.find((entry) => entry.id === id);
-    if (!item) throw new Error(t("This message has already been sent or removed and cannot be edited."));
-    if (item.uncertain) throw new Error(t("Delivery is unconfirmed. Inspect the terminal before sending the message again."));
-    const next = text.trim();
-    if (!next && !item.attachments.length) throw new Error(t("Enter a message or keep at least one attachment."));
-    item.text = next;
-    this.refreshQueueCheckpoint(paneId);
-    await this.pushTranscript();
-  }
-
-  removeQueued(paneId: string, id: number): void {
-    if (this.delivering.get(paneId) === id) throw new Error(t("A message is already being sent to this terminal."));
-    const queue = this.queues.get(paneId) ?? [];
-    this.queues.set(paneId, queue.filter((item) => item.id !== id));
-    this.refreshQueueCheckpoint(paneId);
-    void this.pushTranscript();
-  }
-
-  /** 把佇列中的訊息立刻送出（插入正在進行的回合）。 */
-  async insertQueued(paneId: string, id: number): Promise<void> {
-    this.assertWritable(paneId);
-    const item = this.queues.get(paneId)?.find((entry) => entry.id === id);
-    if (!item) return;
-    await this.deliverQueued(paneId, item, false, true);
-  }
-
-  /** agent 回到空閒時送出佇列的第一則。 */
-  private drainQueues(): void {
-    for (const [paneId, queue] of this.queues) {
-      if (!queue.length || this.delivering.has(paneId)) continue;
-      const pane = this.pane(paneId);
-      if (this.plannerReadOnly(paneId) || this.nativeTerminals?.hasActive(paneId)) continue;
-      const item = queue[0];
-      if (pane?.shell || pane?.agent_status !== 'idle' || item.uncertain || item.autoPaused || !sameQueueTarget(item.target, queueTarget(pane))) continue;
-      void this.deliverQueued(paneId, item, true).catch((error) => {
-        if (!['status_mismatch', 'blocked', 'planner_read_only', 'native_occupied'].includes((error as { code?: string }).code ?? '')) this.post({ type: 'error', text: describe(error) });
-      });
+    this.delivering.add(paneId);
+    try {
+      await this.openTask(pane.tab_id).catch(() => undefined);
+      this.assertWritable(paneId);
+      if (!sameTerminalTarget(target, terminalTarget(this.pane(paneId)))) {
+        throw new Error(t('The terminal session has changed. Review your draft before sending it to the current session.'));
+      }
+      const root = this.collaboration?.getTaskForTab(pane.tab_id)?.checkoutPath ?? this.paneCheckout(paneId);
+      await this.deliverNow(paneId, this.withAttachments(text, options.attachments ?? [], root), options.model, options.effort, target);
+    } catch (error) {
+      if (error instanceof HerdrError && error.outcomeUnknown) {
+        throw new Error(t('Delivery is unconfirmed. Inspect the terminal before sending the message again.'));
+      }
+      throw error;
+    } finally {
+      this.delivering.delete(paneId);
+      this.scheduleRefresh(300);
     }
   }
 
@@ -1167,40 +1071,9 @@ export class Controller implements vscode.Disposable {
     return `${text}\n\n${refs.join(' ')}`.trim();
   }
 
-  private async deliverQueued(paneId: string, item: QueuedMessage, idleOnly: boolean, omitModel = false): Promise<void> {
-    this.assertWritable(paneId);
-    if (item.uncertain) throw new Error(t("Delivery is unconfirmed. Inspect the terminal before sending the message again."));
-    const pane = this.pane(paneId);
-    if (!sameQueueTarget(item.target, queueTarget(pane))) throw new Error(t("The terminal session has changed. Copy the message into the current session if you still want to send it."));
-    if (this.delivering.has(paneId)) throw new Error(t("A message is already being sent to this terminal."));
-    const root = pane && this.collaboration?.getTaskForTab(pane.tab_id)?.checkoutPath;
-    this.delivering.set(paneId, item.id);
-    try {
-      await this.deliverNow(
-        paneId, this.withAttachments(item.text, item.attachments, root ?? pane?.foreground_cwd ?? pane?.cwd),
-        omitModel ? undefined : item.model, omitModel ? undefined : item.effort, { ...item.target, idleOnly },
-      );
-      const queue = this.queues.get(paneId) ?? [];
-      this.queues.set(paneId, queue.filter((queued) => queued.id !== item.id));
-    } catch (error) {
-      const code = (error as { code?: string }).code ?? '';
-      if (error instanceof HerdrError && error.outcomeUnknown) {
-        item.uncertain = true;
-        throw new Error(t("Delivery is unconfirmed. Inspect the terminal before sending the message again."));
-      }
-      if (!['status_mismatch', 'blocked', 'planner_read_only'].includes(code)) item.autoPaused = true;
-      throw error;
-    } finally {
-      this.delivering.delete(paneId);
-      this.scheduleRefresh(300);
-      this.refreshQueueCheckpoint(paneId);
-      void this.pushTranscript().catch(() => undefined);
-    }
-  }
-
   private async deliverNow(
-    paneId: string, text: string, model?: string, effort?: string,
-    options: Partial<QueueTarget> & { idleOnly?: boolean } = {},
+    paneId: string, text: string, model: string | undefined, effort: string | undefined,
+    target: TerminalTarget,
   ): Promise<void> {
     this.assertWritable(paneId);
     const pane = this.pane(paneId);
@@ -1214,13 +1087,14 @@ export class Controller implements vscode.Disposable {
     const preset =
       this.presets().find((item) => item.id === memory?.presetId) ?? presetForKind(this.presets(), pane.agent);
     const next: PaneMemory = { presetId: preset?.id ?? memory?.presetId ?? '', model: memory?.model, effort: memory?.effort };
+    const switchOptions = { ...target, idleOnly: true };
 
     if (pane.agent && preset?.switchStyle === 'codex-menu' && ((model && model !== memory?.model) || (effort && effort !== memory?.effort))) {
       const current = await this.transcripts.read(pane).catch(() => null);
       const nextModel = model ?? current?.model ?? memory?.model;
       const nextEffort = effort ?? current?.effort ?? memory?.effort;
       if (!nextModel || !nextEffort) throw new Error(t("The current Codex model or effort could not be determined. Select both before sending."));
-      await this.codexSwitch(paneId, nextModel, nextEffort, options);
+      await this.codexSwitch(paneId, nextModel, nextEffort, switchOptions);
       next.model = nextModel;
       next.effort = nextEffort;
       model = effort = undefined;
@@ -1228,123 +1102,39 @@ export class Controller implements vscode.Disposable {
     if (pane.agent && preset && model && model !== memory?.model) {
       const command = switchCommand(preset.switchModel, 'model', model);
       if (command) {
-        await this.prompt(paneId, command, options);
+        await this.prompt(paneId, command, switchOptions);
         next.model = model;
       }
     }
     if (pane.agent && preset && effort && effort !== memory?.effort) {
       const command = switchCommand(preset.switchEffort, 'effort', effort);
       if (command) {
-        await this.prompt(paneId, command, options);
+        await this.prompt(paneId, command, switchOptions);
         next.effort = effort;
       }
     }
     if (next.presetId) await this.rememberPane(paneId, next);
     this.assertPlannerWritable(paneId);
-    await this.client.send(paneId, text, options);
+    await this.client.send(paneId, text, target);
     await this.recordDeliveredMessage(task?.id, paneId, text);
-    this.scheduleRefresh(300);
   }
 
-  private async prompt(paneId: string, text: string, options: Partial<QueueTarget> & { idleOnly?: boolean }): Promise<void> {
+  private async prompt(paneId: string, text: string, options: Partial<TerminalTarget> & { idleOnly?: boolean }): Promise<void> {
     this.assertPlannerWritable(paneId);
     await this.client.send(paneId, text, options);
     await sleep(300);
   }
 
-  async showScreen(paneId: string, show: boolean): Promise<void> {
-    if (show) this.screenPanes.add(paneId);
-    else this.screenPanes.delete(paneId);
-    await this.pushTranscript();
-  }
-
   async sendKeys(paneId: string, keys: string[]): Promise<void> {
-    await this.client.keys(paneId, keys, queueTarget(this.pane(paneId)));
+    this.assertWritable(paneId);
+    const target = terminalTarget(this.pane(paneId));
+    if (!target) throw new Error(t("The agent session could not be verified."));
+    await this.client.keys(paneId, keys, target);
     await sleep(250);
-    await this.pushTranscript();
+    await this.pushTranscript(paneId);
   }
 
-  // ---------- 終端機抽屜（xterm attach） ----------
-
-  /** webview 訂閱某 pane 的 framed attach 串流（抽屜開啟時）。observe=true 為唯讀鏡像。 */
-  async subscribeTerminal(paneId: string, observe = true): Promise<void> {
-    const pane = this.pane(paneId);
-    if (!pane) throw new Error(t("This pane is closed."));
-    this.terminalSubscribed = paneId;
-    const generation = ++this.terminalGeneration;
-    const mode: 'readonly' | 'interactive' = observe ? 'readonly' : 'interactive';
-    // 同一 pane 同模式已有活串流 → 不重複附接。
-    if (this.terminalStream?.paneId === paneId && this.terminalStream.mode === mode) return;
-    this.teardownTerminalStream();
-    const { cols, rows } = await this.client.terminalSize(paneId).catch(() => ({ cols: 80, rows: 24 }));
-    let stream: AttachStream;
-    try {
-      stream = await this.client.attach(paneId, { cols, rows, observe });
-    } catch (error) {
-      if (this.terminalGeneration === generation) this.terminalSubscribed = null;
-      this.post({ type: 'terminalFrame', paneId, seq: 1, close: describe(error) });
-      throw error;
-    }
-    // 晚到的舊附接（同 pane 競態或已切走）：直接丟棄並關閉，不覆蓋新串流。
-    if (this.terminalSubscribed !== paneId || this.terminalGeneration !== generation) {
-      stream.close();
-      return;
-    }
-    this.terminalStream = {
-      paneId, stream, seq: 0, pendingBytes: new Map(),
-      identity: paneIdentity(pane), generation, mode, ackedSeq: 0,
-    };
-    stream.onData((data) => this.forwardTerminalData(paneId, generation, data));
-    stream.onResize((c, r) => this.forwardTerminalResize(paneId, generation, c, r));
-    stream.onClose((reason) => this.handleTerminalStreamClose(paneId, generation, reason));
-    // 先套尺寸（reset），後續 DATA（first paint）依序到達。
-    this.pushTerminalFrame(paneId, generation, { reset: true, cols, rows });
-  }
-
-  /** webview 關閉抽屜或切走 pane 時釋放串流。 */
-  unsubscribeTerminal(paneId: string): void {
-    if (this.terminalSubscribed === paneId) this.terminalSubscribed = null;
-    if (this.terminalStream?.paneId === paneId) this.teardownTerminalStream();
-  }
-
-  /** WebviewView 被銷毀/隱藏時，釋放所有終端機訂閱。 */
-  releaseTerminal(): void {
-    this.terminalSubscribed = null;
-    this.teardownTerminalStream();
-  }
-
-  /** 已連續寫入 xterm 的 seq 回報：只累計清除連續 seq（跳號不清），推進背壓 CREDIT。 */
-  terminalAck(paneId: string, seq: number): void {
-    const ts = this.terminalStream;
-    if (!ts || ts.paneId !== paneId || seq <= ts.ackedSeq) return;
-    let bytes = 0;
-    for (let s = ts.ackedSeq + 1; s <= seq; s++) {
-      const n = ts.pendingBytes.get(s);
-      if (n === undefined) break; // 跳號：停止，不清後續
-      bytes += n;
-      ts.pendingBytes.delete(s);
-      ts.ackedSeq = s;
-    }
-    if (bytes > 0) ts.stream.credit(bytes);
-  }
-
-  /**
-   * xterm 打字透傳。共用寫入權限與互斥：
-   * - 只接受「目前 pane + 訂閱代次 + 串流實例」吻合的輸入；
-   * - 投遞中或原生終端機占用時暫停；協作唯讀拒收；唯讀串流拒收；
-   * - 附接後 session 身分已變（restarted）時拒收，等重連。
-   */
-  async terminalInput(paneId: string, data: string): Promise<void> {
-    const ts = this.terminalStream;
-    if (!ts || ts.paneId !== paneId || this.openPaneId !== paneId) return;
-    if (ts.mode !== 'interactive') return;
-    const pane = this.pane(paneId);
-    if (!pane) return;
-    if (this.delivering.has(paneId) || this.nativeTerminals.hasActive(paneId)) return;
-    if (this.plannerReadOnly(paneId)) return;
-    if (ts.identity && !sameIdentity(ts.identity, paneIdentity(pane))) return;
-    ts.stream.write(data);
-  }
+  // ---------- 終端機唯讀鏡像 ----------
 
   /** 在 VS Code Editor 開啟原生 `hc attach` 終端機（全互動逃生艙）。 */
   async openNativeTerminal(paneId: string): Promise<void> {
@@ -1356,56 +1146,7 @@ export class Controller implements vscode.Disposable {
     if (this.delivering.has(paneId)) {
       throw new Error(t("A message is already being sent to this terminal. Wait for it to finish before opening the terminal."));
     }
-    // 原生終端機與 webview 同時寫入會搶同一回合；先把 webview 抽屜的寫入讓給原生。
-    this.unsubscribeTerminal(paneId);
     this.nativeTerminals.open(paneId, pane.label ?? pane.name ?? pane.agent ?? undefined);
-  }
-
-  /** 統一推送 terminalFrame：每個 seq 都登記 pendingBytes（非 data 為 0），供連續 credit 清除。 */
-  private pushTerminalFrame(
-    paneId: string,
-    generation: number,
-    fields: { reset?: boolean; cols?: number; rows?: number; data?: string; close?: string },
-  ): void {
-    const ts = this.terminalStream;
-    if (!ts || ts.paneId !== paneId || ts.generation !== generation) return;
-    const seq = ts.seq + 1;
-    ts.seq = seq;
-    ts.pendingBytes.set(seq, fields.data ? Buffer.byteLength(fields.data, 'utf8') : 0);
-    this.post({ type: 'terminalFrame', paneId, seq, ...fields });
-  }
-
-  private forwardTerminalData(paneId: string, generation: number, data: string): void {
-    this.pushTerminalFrame(paneId, generation, { data });
-  }
-
-  private forwardTerminalResize(paneId: string, generation: number, cols: number, rows: number): void {
-    this.pushTerminalFrame(paneId, generation, { cols, rows });
-  }
-
-  private handleTerminalStreamClose(paneId: string, generation: number, reason?: string): void {
-    const ts = this.terminalStream;
-    if (!ts || ts.paneId !== paneId || ts.generation !== generation) return; // 舊串流關閉：忽略
-    this.terminalStream = null;
-    this.post({ type: 'terminalFrame', paneId, seq: ts.seq + 1, close: reason ?? '' });
-    // 串流因 loss/restarted 結束：若 webview 仍訂閱此 pane，自動重連。
-    if (this.terminalSubscribed === paneId) this.scheduleTerminalReattach(paneId);
-  }
-
-  private scheduleTerminalReattach(paneId: string): void {
-    clearTimeout(this.terminalReattachTimer);
-    this.terminalReattachTimer = setTimeout(() => {
-      if (this.terminalSubscribed === paneId && !this.terminalStream) {
-        void this.subscribeTerminal(paneId).catch(() => undefined);
-      }
-    }, 1500);
-  }
-
-  private teardownTerminalStream(): void {
-    clearTimeout(this.terminalReattachTimer);
-    const ts = this.terminalStream;
-    this.terminalStream = null;
-    if (ts) ts.stream.close();
   }
 
   private async readScreen(paneId: string): Promise<string> {
@@ -1424,7 +1165,7 @@ export class Controller implements vscode.Disposable {
   }
 
   /** 用方向鍵把反白移到目標選項。只用方向鍵，因為數字鍵會直接選擇並寫入全域預設值。 */
-  private async highlight(paneId: string, kind: MenuKind, target: string, identity: Partial<QueueTarget>): Promise<boolean> {
+  private async highlight(paneId: string, kind: MenuKind, target: string, identity: Partial<TerminalTarget>): Promise<boolean> {
     for (let step = 0; step < 30; step++) {
       const { kind: now, screen } = await this.waitForMenu(paneId, [kind], 1500);
       if (now !== kind) return false;
@@ -1442,7 +1183,7 @@ export class Controller implements vscode.Disposable {
    * 在 Codex 的 /model 選單中選擇模型與 effort。最後按 s，只套用到目前 session。
    * 找不到選項時按 Esc 離開選單並回報錯誤。
    */
-  private async codexSwitch(paneId: string, model: string, effort: string, options: Partial<QueueTarget> & { idleOnly?: boolean }): Promise<void> {
+  private async codexSwitch(paneId: string, model: string, effort: string, options: Partial<TerminalTarget> & { idleOnly?: boolean }): Promise<void> {
     const keys = (keys: string[]) => {
       this.assertPlannerWritable(paneId);
       return this.client.keys(paneId, keys, options);
@@ -1518,14 +1259,13 @@ export class Controller implements vscode.Disposable {
     const choice = await vscode.window.showWarningMessage(t("Close \"{0}\"?", name), { modal: true, detail }, t("Close"));
     if (choice !== t("Close")) return;
     await this.client.closePane(paneId);
-    this.queues.delete(paneId);
     await this.refresh();
   }
 
   /** 在確認畫面選擇第 number 個選項：用方向鍵移動再按 Enter。 */
   async chooseOption(paneId: string, number: number): Promise<void> {
     this.assertWritable(paneId);
-    const identity = queueTarget(this.pane(paneId));
+    const identity = terminalTarget(this.pane(paneId));
     if (!identity) throw new Error(t("The agent session could not be verified."));
     for (let step = 0; step < 20; step++) {
       const options = parseDialog(await this.readScreen(paneId));
@@ -1547,14 +1287,14 @@ export class Controller implements vscode.Disposable {
   // ---------- @ 與 / 補全 ----------
 
   async complete(paneId: string, trigger: '/' | '@', query: string): Promise<CompletionItem[]> {
-    if (trigger === '@') return this.completeFiles(query);
+    const root = this.paneCheckout(paneId);
+    if (trigger === '@') return this.completeFiles(query, root);
     const pane = this.pane(paneId);
     const preset = this.presetOf(paneId);
-    return this.commands.list(pane?.agent ?? preset?.kind ?? null, this.selectedWorktreePath(), preset?.slashCommands ?? [], query);
+    return this.commands.list(pane?.agent ?? preset?.kind ?? null, root, preset?.slashCommands ?? [], query);
   }
 
-  private async completeFiles(query: string): Promise<CompletionItem[]> {
-    const root = this.selectedWorktreePath();
+  private async completeFiles(query: string, root: string): Promise<CompletionItem[]> {
     const cleaned = query.replace(/[\[\]{}*?!]/g, '');
     const glob = cleaned ? `**/*${cleaned}*` : '**/*';
     const exclude = '{**/node_modules/**,**/.git/**,**/dist/**,**/out/**,**/.venv/**,**/vendor/**}';
@@ -1577,7 +1317,7 @@ export class Controller implements vscode.Disposable {
     const pane = this.pane(paneId);
     if (!pane?.agent) throw new Error(t("There is no agent in this pane."));
     if (pane.agent_status !== 'idle' && pane.agent_status !== 'done') throw new Error(t("Wait until the agent is idle before refreshing its command list."));
-    const identity = queueTarget(pane);
+    const identity = terminalTarget(pane);
     return this.commands.harvest(pane.agent, {
       type: (text) => this.client.keys(paneId, [text], identity),
       keys: (keys) => this.client.keys(paneId, keys, identity),
@@ -1587,12 +1327,12 @@ export class Controller implements vscode.Disposable {
 
   // ---------- 附加檔案 ----------
 
-  async pickFiles(): Promise<string[]> {
+  async pickFiles(paneId: string): Promise<string[]> {
     const uris = await vscode.window.showOpenDialog({
       canSelectMany: true,
       canSelectFiles: true,
       canSelectFolders: true,
-      defaultUri: vscode.Uri.file(this.selectedWorktreePath()),
+      defaultUri: vscode.Uri.file(this.paneCheckout(paneId)),
       openLabel: t("Attach"),
     });
     return (uris ?? []).map((uri) => uri.fsPath);
@@ -1619,7 +1359,7 @@ export class Controller implements vscode.Disposable {
 
   async interrupt(paneId: string): Promise<void> {
     this.assertWritable(paneId);
-    await this.client.interrupt(paneId, queueTarget(this.pane(paneId)));
+    await this.client.interrupt(paneId, terminalTarget(this.pane(paneId)));
   }
 
   currentState(): ProjectState | null {
@@ -1656,8 +1396,9 @@ export class Controller implements vscode.Disposable {
     if (path.isAbsolute(filePath)) {
       candidates.push(filePath);
     } else {
-      const root = this.gitRoot ? this.selectedWorktreePath() : undefined;
-      for (const cwd of [pane?.cwd, pane?.foreground_cwd, root]) {
+      const checkout = this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === pane?.workspace_id)?.cwd
+        ?? (this.gitRoot ? this.selectedWorktreePath() : undefined);
+      for (const cwd of [pane?.cwd, pane?.foreground_cwd, checkout]) {
         if (cwd) candidates.push(path.resolve(cwd, filePath));
       }
       if (!candidates.length) candidates.push(path.resolve(filePath));
@@ -1677,14 +1418,35 @@ export class Controller implements vscode.Disposable {
     });
   }
 
-  private launchCheckout(tabId?: string | null): string {
-    if (!this.gitRoot) throw new Error(t("No Git project is open."));
-    if (!tabId) return this.selectedWorktreePath();
-    const tab = this.snapshot?.tabs.find((candidate) => candidate.tab_id === tabId);
-    const checkout = this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === tab?.workspace_id)?.cwd;
+  private spaceCheckout(spaceId: string): string {
+    const space = this.state?.spaces.find((candidate) => candidate.id === spaceId);
+    if (!space) throw new Error(t("This space is no longer available."));
+    return space.cwd;
+  }
+
+  private paneCheckout(paneId: string): string {
+    const pane = this.pane(paneId);
+    if (!pane) throw new Error(t("This pane is closed."));
+    const checkout = this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === pane.workspace_id)?.cwd
+      ?? pane.cwd ?? pane.foreground_cwd;
     if (!checkout) throw new Error(t("The current task could not be found. Refresh and try again."));
     return checkout;
   }
+
+  private launchCheckout(tabId?: string | null, spaceId?: string): string {
+    if (tabId) {
+      const tab = this.snapshot?.tabs.find((candidate) => candidate.tab_id === tabId);
+      const checkout = this.snapshot?.workspaces.find((workspace) => workspace.workspace_id === tab?.workspace_id)?.cwd;
+      if (!checkout || (spaceId && spaceId !== (tab?.space_id ?? tab?.workspace_id))) {
+        throw new Error(t("The current task could not be found. Refresh and try again."));
+      }
+      return checkout;
+    }
+    if (spaceId) return this.spaceCheckout(spaceId);
+    if (!this.gitRoot) throw new Error(t("No Git project is open."));
+    return this.selectedWorktreePath();
+  }
+
 }
 
 function config(): vscode.WorkspaceConfiguration {

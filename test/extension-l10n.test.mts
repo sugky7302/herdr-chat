@@ -26,6 +26,8 @@ const bundle = await build({
               return host.disposePromise;
             }
             async refresh() {}
+            currentState() { return null; }
+            createTerminalMirror() { return { session: { release() {} }, dispose() {} }; }
           }
           export function describe(error) { return String(error); }
         ` };

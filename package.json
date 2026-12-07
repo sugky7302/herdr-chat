@@ -2,7 +2,7 @@
   "name": "herdr-vscode",
   "displayName": "herdr Agents",
   "description": "%extension.description%",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "publisher": "arvin",
   "repository": {
     "type": "git",
@@ -415,7 +415,6 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/vscode": "~1.105.0",
-    "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",

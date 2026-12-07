@@ -1,7 +1,7 @@
 import { parsePrompt } from '../src/codexMenu.ts';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
-import { Window, type HTMLButtonElement as DOMButton, type HTMLDetailsElement as DOMDetails, type HTMLElement as DOMElement, type HTMLInputElement as DOMInput, type HTMLTextAreaElement as DOMTextArea } from 'happy-dom';
+import { Window, type HTMLButtonElement as DOMButton, type HTMLElement as DOMElement, type HTMLInputElement as DOMInput, type HTMLTextAreaElement as DOMTextArea } from 'happy-dom';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -9,117 +9,191 @@ import { fileURLToPath } from 'node:url';
 const bundle = await build({
   absWorkingDir: fileURLToPath(new URL('..', import.meta.url)), entryPoints: ['webview/main.ts'],
   bundle: true, write: false, format: 'iife', loader: { '.css': 'empty' }, logLevel: 'silent',
+  plugins: [{
+    name: 'mock-xterm',
+    setup(builder) {
+      builder.onResolve({ filter: /^@xterm\/xterm$/ }, () => ({ path: 'xterm', namespace: 'mock-xterm' }));
+      builder.onLoad({ filter: /.*/, namespace: 'mock-xterm' }, () => ({
+        loader: 'js',
+        contents: `export class Terminal {
+          constructor(options) {
+            this.element = document.createElement('div');
+            this.element.className = 'xterm';
+            this.element.dataset.disableStdin = String(options.disableStdin);
+            this.resize(options.cols, options.rows);
+          }
+          open(viewport) { viewport.append(this.element); }
+          resize(cols, rows) { this.element.dataset.size = cols + 'x' + rows; }
+          onRender() {}
+          write(data, done) { this.element.append(data); queueMicrotask(done); }
+          dispose() { this.element.remove(); }
+        }`,
+      }));
+    },
+  }],
 });
 
-function fixture(language = 'zh-TW', browserLanguage = 'en-US') {
+function fixture(language = 'zh-TW', browserLanguage = 'en-US', editorPane?: string) {
   const window = new Window({ url: 'http://localhost', settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } });
   const document = window.document;
   document.documentElement.lang = language;
   Object.defineProperty(window.navigator, 'language', { configurable: true, value: browserLanguage });
   document.body.innerHTML = '<div id="app"></div>';
-  // DOM 測試不計算版面。以連接狀態模擬瀏覽器量測，另以真實瀏覽器驗證捲動。
-  Object.defineProperty(window.HTMLElement.prototype, 'scrollHeight', { configurable: true, get() {
-    return this.classList.contains('messages') ? (this.isConnected ? 1000 : 0) : 34;
-  } });
-  Object.defineProperty(window.HTMLElement.prototype, 'clientHeight', { configurable: true, get() {
-    return this.classList.contains('messages') && this.isConnected ? 400 - document.querySelectorAll('.queue-item').length * 20 : 0;
-  } });
-  Object.defineProperty(window.HTMLElement.prototype, 'scrollTop', { configurable: true,
-    get() { return this.__scrollTop ?? 0; },
-    set(value) { this.__scrollTop = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); },
-  });
-  window.HTMLElement.prototype.scrollTo = function (options: any) { this.scrollTop = options.top ?? 0; };
+  if (editorPane) document.body.dataset.editorPane = encodeURIComponent(editorPane);
   const sent: any[] = [];
   const paneId = 'wE:p1';
   const state: any = {
     connected: true, repoName: 'test', repoRoot: '/tmp/test', worktrees: [], workspaceId: 'wE', workspaceLabel: 'test', presets: [],
-    tabs: [{ tabId: 'wE:t1', label: 'test', number: 1, focused: true, status: 'working', agents: [
+    spaces: [{ id: 's1', label: 'test', cwd: '/tmp/test', focused: true, desktop: true, projectWorktree: true }],
+    tabs: [{ tabId: 'wE:t1', spaceId: 's1', label: 'test', number: 1, focused: true, status: 'working', agents: [
       { paneId, name: 'claude', kind: 'claude', label: null, presetId: null, status: 'working', title: 'Claude', focused: true },
       { paneId: 'wE:p2', name: 'codex', kind: 'codex', label: null, presetId: null, status: 'working', title: 'Codex', focused: false },
     ] }],
   };
-  const transcript: any = { paneId, source: 'claude', messages: [{ role: 'assistant', text: '工作進行中。' }], usage: { contextTokens: 1 }, queue: [] };
+  const transcript: any = { paneId, source: 'claude', messages: [{ role: 'assistant', text: '工作進行中。' }], usage: { contextTokens: 1 } };
   (window as any).acquireVsCodeApi = () => ({ getState: () => ({ route: { view: 'pane', paneId }, drafts: {} }), setState() {}, postMessage(message: any) { sent.push(message); } });
   const emit = (data: unknown) => window.dispatchEvent(new window.MessageEvent('message', { data }));
   window.eval(bundle.outputFiles[0].text);
   emit({ type: 'state', state: structuredClone(state) });
   emit({ type: 'transcript', transcript: structuredClone(transcript) });
   const input = () => document.querySelector<DOMTextArea>('.chat-input > textarea')!;
-  const messages = () => document.querySelector<DOMElement>('.messages')!;
   const updateState = () => { state.tabs[0].agents[1].title += '.'; emit({ type: 'state', state: structuredClone(state) }); };
   const updateTranscript = () => emit({ type: 'transcript', transcript: structuredClone(transcript) });
-  return { window, document, sent, paneId, state, transcript, emit, input, messages, updateState, updateTranscript };
+  return { window, document, sent, paneId, state, transcript, emit, input, updateState, updateTranscript };
 }
 
-test('沒有可讀紀錄時聊天區保持空白，不顯示終端機文字與後備提示', async () => {
-  for (const language of ['zh-TW', 'en']) {
-    for (const status of ['idle', 'working', 'blocked']) {
-      const f = fixture(language);
-      try {
-        f.state.tabs[0].agents[0].status = status; f.updateState();
-        f.transcript.source = 'terminal';
-        f.transcript.messages = [{ role: 'terminal', text: '$ codex\nTerminal output only' }];
-        f.updateTranscript();
-        assert.equal(f.messages().childElementCount, 0, `${language}/${status}`);
-        assert.equal(f.messages().textContent, '');
-        assert.ok(f.input().isConnected, '保留輸入框');
-      } finally { await f.window.happyDOM.close(); }
-    }
-  }
-});
-
-test('原生紀錄沒有訊息時保持空白，收到可讀訊息後正常顯示', async () => {
-  for (const source of ['claude', 'codex', 'agy', 'pi']) {
-    const f = fixture();
-    try {
-      f.transcript.source = source;
-      f.transcript.messages = []; f.updateTranscript();
-      assert.equal(f.messages().childElementCount, 0, source);
-      f.transcript.messages = [{ role: 'assistant', text: '已讀取新的對話紀錄。' }]; f.updateTranscript();
-      assert.match(f.messages().textContent!, /已讀取新的對話紀錄。/);
-      assert.ok(f.messages().querySelector('.thinking'), '收到可讀紀錄後保留工作狀態');
-    } finally { await f.window.happyDOM.close(); }
-  }
-});
-
-test('隱藏終端機文字時保留可讀訊息、工具輸出與錯誤通知', async () => {
+test('同一個 Space 清單可開啟其他專案的問題，並將新問題送到指定 Space', async () => {
   const f = fixture();
   try {
-    f.transcript.source = 'terminal';
-    f.transcript.messages = [
-      { role: 'terminal', text: 'Raw terminal snapshot' },
-      { role: 'user', text: '請檢查執行結果' },
-      { role: 'tool', tool: 'Bash', text: 'Actual command output' },
-      { role: 'assistant', text: '檢查完成。' },
-      { role: 'notice', text: 'This pane is closed.' },
-    ];
-    f.updateTranscript();
-    assert.equal(f.messages().querySelector('.terminal'), null);
-    assert.doesNotMatch(f.messages().textContent!, /Raw terminal snapshot/);
-    assert.match(f.messages().textContent!, /請檢查執行結果/);
-    assert.match(f.messages().textContent!, /Actual command output/);
-    assert.match(f.messages().textContent!, /檢查完成。/);
-    assert.match(f.messages().textContent!, /This pane is closed\./);
+    f.state.spaces.push({
+      id: 's2', label: '其他專案', cwd: '/tmp/other', focused: false, desktop: true, projectWorktree: false,
+    });
+    f.state.tabs.push({
+      tabId: 'wB:t1', spaceId: 's2', label: '其他問題', number: 2, focused: false, status: 'working',
+      agents: [{ paneId: 'wB:p1', name: 'claude', kind: 'claude', label: null, title: 'Claude', status: 'working' }],
+    });
+    f.updateState();
+    f.document.querySelector<DOMButton>('.space-home')!.click();
+    const other = f.document.querySelector('[data-space-id="s2"]')!;
+    assert.match(other.textContent, /其他專案/);
+    assert.match(other.textContent, /其他問題/);
+    assert.doesNotMatch(f.document.querySelector('[data-space-id="s1"]')!.textContent, /其他問題/);
+    other.querySelector<DOMButton>('.space-actions button')!.click();
+    assert.deepEqual(structuredClone(f.sent.find(({ type }) => type === 'newTab')), { type: 'newTab', spaceId: 's2' });
+    other.querySelector<DOMButton>('.row')!.click();
+    f.document.querySelector<DOMButton>('[data-agent-pane="wB:p1"]')!.click();
+    assert.equal(f.sent.filter(({ type }) => type === 'openPane').at(-1).paneId, 'wB:p1');
+    assert.equal(f.sent.some(({ type }) => type === 'switchWorktree' || type === 'focusTab'), false);
+    f.document.querySelector<DOMButton>('.space-home')!.click();
+    assert.equal(f.document.querySelectorAll('main.space-list details[open]').length, 2);
   } finally { await f.window.happyDOM.close(); }
 });
 
-test('沒有可讀紀錄時仍可送出訊息，終端機回顯不會移除待確認訊息', async () => {
+test('新增 agent 選擇其他 Space 後限制目的地，並傳送該 Space 的 ID', async () => {
   const f = fixture();
   try {
-    f.state.tabs[0].agents[0].status = 'idle'; f.updateState();
-    f.transcript.source = 'terminal';
-    f.transcript.messages = [{ role: 'terminal', text: '$ codex' }]; f.updateTranscript();
-    const input = f.input(); input.value = '開始新的工作'; input.dispatchEvent(new f.window.Event('input'));
-    f.document.querySelector<DOMButton>('button.send-button')!.click();
-    assert.equal(f.sent.find((message) => message.type === 'send')?.text, '開始新的工作');
-    assert.match(f.messages().querySelector('.turn.user.pending')!.textContent, /開始新的工作/);
-    f.transcript.messages = [{ role: 'terminal', text: '$ codex\n開始新的工作' }]; f.updateTranscript();
-    assert.match(f.messages().querySelector('.turn.user.pending')!.textContent, /開始新的工作/);
-    assert.equal(f.messages().querySelector('.terminal'), null);
-    f.transcript.source = 'codex';
-    f.transcript.messages = [{ role: 'user', text: '開始新的工作' }]; f.updateTranscript();
-    assert.equal(f.messages().querySelectorAll('.turn.user').length, 1);
-    assert.equal(f.messages().querySelector('.turn.user.pending'), null);
+    f.state.spaces.push({ id: 's2', label: 'Other', cwd: '/tmp/other', desktop: true, projectWorktree: false });
+    f.state.tabs.push({ tabId: 'other-tab', spaceId: 's2', label: 'Other task', agents: [] });
+    f.updateState();
+    f.emit({ type: 'navigate', view: 'newAgent' });
+    const space = f.document.querySelector<any>('select[aria-label="Space"]')!;
+    assert.equal(space.value, 's1');
+    space.value = 's2';
+    space.dispatchEvent(new f.window.Event('change'));
+    const destination = f.document.querySelector<any>('.form label:nth-child(3) select')!;
+    assert.equal(destination.options.length, 2);
+    assert.equal(destination.options[1].value, 'other-tab');
+    const start = Array.from(f.document.querySelectorAll<DOMButton>('main button'))
+      .find((button) => button.textContent.trim() === '啟動');
+    assert.ok(start);
+    start.click();
+    const message = f.sent.find(({ type }) => type === 'newAgent');
+    assert.equal(message.spaceId, 's2');
+    assert.equal(message.tabId, null);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('工具列開啟目前 agent 的編輯器對話，帶入草稿', async () => {
+  const f = fixture();
+  try {
+    f.input().value = '帶到編輯器';
+    f.input().dispatchEvent(new f.window.Event('input'));
+    const button = f.document.querySelector<DOMButton>('.conversation-editor-button')!;
+    assert.equal(button.getAttribute('aria-label'), '在編輯器開啟對話');
+    button.click();
+    const request = f.sent.find(({ type }) => type === 'openConversationEditor');
+    assert.equal(request.paneId, f.paneId);
+    assert.equal(request.draft.text, '帶到編輯器');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('編輯器載入指定 agent 的對話、草稿及確認選項', async () => {
+  const f = fixture('zh-TW', 'en-US', 'wE:p2');
+  try {
+    assert.equal(f.document.querySelector('main.task')?.getAttribute('data-pane-id'), 'wE:p2');
+    assert.equal(f.document.querySelector('.conversation-editor-button'), null);
+    assert.equal(f.document.activeElement, f.input());
+    f.emit({ type: 'conversationDraft', paneId: 'wE:p2', draft: { text: '共用草稿' } });
+    assert.equal(f.input().value, '共用草稿');
+    const option = { number: 1, text: '允許', highlighted: true };
+    f.emit({ type: 'transcript', revision: 9, transcript: { ...f.transcript, paneId: 'wE:p2', dialog: [option] } });
+    f.document.querySelector<DOMButton>('.dialog-options button')!.click();
+    assert.deepEqual(structuredClone(f.sent.find(({ type }) => type === 'chooseOption')),
+      { type: 'chooseOption', paneId: 'wE:p2', number: 1 });
+    f.emit({ type: 'transcriptPatch', paneId: 'wE:p2', revision: 10, meta: { dialog: null } });
+    assert.equal(f.document.querySelector('.dialog-options'), null);
+    f.document.querySelector<DOMButton>('[data-task-page="memory"]')!.click();
+    f.document.querySelector<DOMButton>('[data-task-page="chat"]')!.click();
+    assert.equal(f.document.querySelector('main.task')?.getAttribute('data-pane-id'), 'wE:p2');
+    assert.equal(f.input().value, '共用草稿');
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('對話主畫面顯示訊息泡泡，終端機抽屜預設關閉，點擊按鈕才訂閱並顯示訊框', async () => {
+  const f = fixture();
+  try {
+    const messages = f.document.querySelector<DOMElement>('.messages')!;
+    assert.ok(messages, '有對話訊息區');
+    const mirror = f.document.querySelector<DOMElement>('.terminal-mirror')!;
+    assert.equal(mirror.getAttribute('aria-label'), '終端機（唯讀鏡像）');
+    assert.equal(mirror.classList.contains('open'), false, '預設抽屜關閉');
+    assert.equal(f.sent.filter((message) => message.type === 'terminalSubscribe').length, 0, '預設不訂閱');
+
+    f.document.querySelector<DOMButton>('[aria-label="切換即時終端機"]')!.click();
+    assert.deepEqual(structuredClone(f.sent.find((message) => message.type === 'terminalSubscribe')),
+      { type: 'terminalSubscribe', paneId: f.paneId, observe: true });
+    assert.equal(mirror.classList.contains('open'), true, '點擊後展開');
+
+    f.emit({ type: 'terminalFrame', streamId: 1, paneId: f.paneId, seq: 1, reset: true, cols: 100, rows: 30 });
+    f.emit({ type: 'terminalFrame', streamId: 1, paneId: f.paneId, seq: 2, data: '即時輸出' });
+    f.emit({ type: 'terminalFrame', streamId: 1, paneId: f.paneId, seq: 3, cols: 90, rows: 28 });
+    const terminal = mirror.querySelector<DOMElement>('.xterm')!;
+    assert.equal(terminal.dataset.disableStdin, 'true');
+    assert.equal(terminal.dataset.size, '90x28');
+    assert.match(mirror.textContent!, /即時輸出/);
+    assert.equal(f.sent.filter((message) => message.type === 'terminalAck').at(-1).seq, 1);
+    await Promise.resolve();
+    assert.equal(f.sent.filter((message) => message.type === 'terminalAck').at(-1).seq, 3);
+  } finally { await f.window.happyDOM.close(); }
+});
+
+test('開啟抽屜後切換 agent 會重新訂閱，關閉抽屜釋放鏡像', async () => {
+  const f = fixture();
+  try {
+    f.document.querySelector<DOMButton>('[aria-label="切換即時終端機"]')!.click();
+    f.emit({ type: 'terminalFrame', streamId: 1, paneId: f.paneId, seq: 1, reset: true, cols: 100, rows: 30 });
+    f.emit({ type: 'terminalFrame', streamId: 1, paneId: f.paneId, seq: 2, data: '第一個 agent' });
+    f.emit({ type: 'openedPane', paneId: 'wE:p2' });
+    f.emit({ type: 'terminalFrame', streamId: 1, paneId: 'wE:p2', seq: 1, reset: true, cols: 80, rows: 24 });
+    f.emit({ type: 'terminalFrame', streamId: 1, paneId: 'wE:p2', seq: 2, data: '第二個 agent' });
+    assert.match(f.document.querySelector('.xterm')?.textContent ?? '', /第二個 agent/);
+    assert.deepEqual(
+      f.sent.filter((m) => m.type === 'terminalSubscribe' || m.type === 'terminalUnsubscribe').map(({ type, paneId }) => [type, paneId]),
+      [['terminalSubscribe', f.paneId], ['terminalUnsubscribe', f.paneId], ['terminalSubscribe', 'wE:p2']],
+    );
+    f.document.querySelector<DOMButton>('[aria-label="切換即時終端機"]')!.click();
+    assert.deepEqual(structuredClone(f.sent.at(-1)), { type: 'terminalUnsubscribe', paneId: 'wE:p2' });
+    assert.equal(f.document.querySelector<DOMElement>('.terminal-mirror')!.classList.contains('open'), false);
   } finally { await f.window.happyDOM.close(); }
 });
 
@@ -129,7 +203,6 @@ test('分頁式 Allow 顯示目前選項與操作說明，點擊後才送出選�
     const screen = readFileSync(new URL('./fixtures-paged-allow-screen.txt', import.meta.url), 'utf8');
     const prompt = parsePrompt(screen);
     f.state.tabs[0].agents[0].status = 'idle'; f.updateState();
-    f.transcript.screen = screen;
     f.transcript.dialog = prompt.options;
     f.transcript.dialogTitle = prompt.title;
     f.transcript.dialogQuestion = prompt.question;
@@ -139,141 +212,10 @@ test('分頁式 Allow 顯示目前選項與操作說明，點擊後才送出選�
     assert.equal(options[0].querySelector('.option-text')!.textContent, 'Allow');
     assert.equal(options[0].querySelector('.option-desc')!.textContent, 'Run the tool and continue');
     assert.equal(f.document.querySelector('.dialog-question')!.textContent, 'Allow the mcp-search MCP server to run tool');
-    assert.equal(f.document.querySelector('.dialog-card details')!.hasAttribute('open'), false);
+    assert.equal(f.document.querySelector('.dialog-card details'), null);
     assert.equal(f.sent.filter((message) => message.type === 'chooseOption').length, 0);
     options[0].click();
     assert.deepEqual(structuredClone(f.sent.find((message) => message.type === 'chooseOption')), { type: 'chooseOption', paneId: f.paneId, number: 1 });
-  } finally { await f.window.happyDOM.close(); }
-});
-
-function queueFixture(attachments: string[] = []) {
-  const f = fixture();
-  f.transcript.queue = [{ id: 7, text: '原本的佇列訊息', attachments }]; f.updateTranscript();
-  return { ...f, edit() { f.document.querySelector<DOMButton>('button[aria-label="修改第 1 則佇列訊息"]')!.click(); } };
-}
-
-test('修改佇列時沿用原輸入框、帶入訊息並聚焦，紙飛機改成編輯圖示', async () => {
-  const f = queueFixture();
-  try {
-    const input = f.input(); f.edit();
-    assert.ok(f.input() === input);
-    assert.equal(f.document.querySelectorAll('textarea').length, 1);
-    assert.ok(f.document.activeElement === input);
-    assert.equal(input.value, '原本的佇列訊息');
-    const button = f.document.querySelector<DOMButton>('.send-button')!;
-    assert.ok(button.querySelector('.icon-edit'));
-    assert.equal(button.getAttribute('aria-label'), '儲存修改');
-    assert.equal(button.querySelector('.icon-send'), null);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('編輯按鈕更新原佇列，不新增訊息；成功後還原草稿與紙飛機', async () => {
-  const f = queueFixture();
-  try {
-    const input = f.input(); input.value = '尚未送出的草稿'; input.dispatchEvent(new f.window.Event('input')); f.edit();
-    input.value = '修改後的訊息'; input.dispatchEvent(new f.window.Event('input'));
-    const save = f.document.querySelector<DOMButton>('.send-button')!; save.click(); save.click();
-    assert.deepEqual(structuredClone(f.sent.filter((message) => message.type === 'updateQueued')), [{ type: 'updateQueued', paneId: f.paneId, id: 7, text: '修改後的訊息' }]);
-    assert.equal(f.sent.filter((message) => message.type === 'send').length, 0);
-    assert.equal(f.input().readOnly, true);
-    f.transcript.queue[0].text = '修改後的訊息'; f.updateTranscript();
-    f.emit({ type: 'queuedUpdated', paneId: f.paneId, id: 7 });
-    assert.ok(f.input() === input);
-    assert.equal(input.value, '尚未送出的草稿');
-    assert.equal(input.readOnly, false);
-    assert.ok(f.document.querySelector('.send-button .icon-send'));
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('Esc 取消修改並還原草稿，不會中斷 agent', async () => {
-  const f = queueFixture();
-  try {
-    const input = f.input(); input.value = '我的草稿'; input.dispatchEvent(new f.window.Event('input')); f.edit();
-    input.value = '不儲存的修改'; input.dispatchEvent(new f.window.Event('input'));
-    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-    assert.equal(input.value, '我的草稿');
-    assert.ok(f.document.querySelector('.send-button .icon-send'));
-    assert.equal(f.sent.filter((message) => message.type === 'interrupt' || message.type === 'updateQueued').length, 0);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('Enter 儲存佇列修改，Shift+Enter 保留換行操作', async () => {
-  const f = queueFixture();
-  try {
-    f.edit(); const input = f.input();
-    input.value = '第一行\n第二行'; input.dispatchEvent(new f.window.Event('input'));
-    const newline = new f.window.KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true });
-    input.dispatchEvent(newline); assert.equal(newline.defaultPrevented, false);
-    assert.equal(f.sent.filter((message) => message.type === 'updateQueued').length, 0);
-    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    assert.equal(f.sent.find((message) => message.type === 'updateQueued')?.text, '第一行\n第二行');
-    assert.equal(f.sent.filter((message) => message.type === 'send').length, 0);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('儲存失敗或內容空白時，保留修改文字並在原輸入框顯示錯誤', async () => {
-  const f = queueFixture();
-  try {
-    f.edit(); const input = f.input();
-    input.value = '   '; input.dispatchEvent(new f.window.Event('input')); f.document.querySelector<DOMButton>('.send-button')!.click();
-    assert.equal(f.sent.filter((message) => message.type === 'updateQueued').length, 0);
-    assert.equal(input.getAttribute('aria-invalid'), 'true');
-    input.value = '要保留的修改'; input.dispatchEvent(new f.window.Event('input'));
-    assert.notEqual(input.getAttribute('aria-invalid'), 'true');
-    f.document.querySelector<DOMButton>('.send-button')!.click();
-    f.emit({ type: 'queuedUpdated', paneId: f.paneId, id: 7, error: '暫時無法更新' });
-    assert.equal(input.value, '要保留的修改');
-    assert.equal(input.readOnly, false);
-    assert.ok(f.document.querySelector('.send-button .icon-edit'));
-    assert.match(f.document.querySelector('.queue-edit-error')!.textContent, /暫時無法更新/);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('訊息已送出時，保留修改內容，可明確轉成新訊息而不會自動送出', async () => {
-  const f = queueFixture();
-  try {
-    const input = f.input(); input.value = '原來的草稿'; input.dispatchEvent(new f.window.Event('input')); f.edit();
-    input.value = '仍要保留的修改'; input.dispatchEvent(new f.window.Event('input'));
-    f.transcript.queue = []; f.updateTranscript();
-    assert.equal(input.value, '仍要保留的修改');
-    assert.equal(f.document.querySelector<DOMButton>('.send-button')!.disabled, true);
-    f.document.querySelector<DOMButton>('button[aria-label="保留為新訊息"]')!.click();
-    assert.equal(input.value, '原來的草稿\n\n仍要保留的修改');
-    assert.ok(f.document.querySelector('.send-button .icon-send'));
-    assert.equal(f.sent.filter((message) => message.type === 'send' || message.type === 'updateQueued').length, 0);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('修改佇列時保留原附件，取消後還原草稿附件', async () => {
-  const f = queueFixture(['/tmp/queued.md']);
-  try {
-    f.emit({ type: 'attachments', paneId: f.paneId, paths: ['/tmp/draft.md'] }); f.edit();
-    assert.match(f.document.querySelector('.chips')!.textContent, /queued.md/);
-    assert.equal(f.document.querySelector('.chips .chip-remove'), null);
-    assert.equal(f.document.querySelector<DOMButton>('button[aria-label="附加檔案"]')!.disabled, true);
-    f.document.querySelector<DOMButton>('button[aria-label="取消修改"]')!.click();
-    assert.match(f.document.querySelector('.chips')!.textContent, /draft.md/);
-    assert.doesNotMatch(f.document.querySelector('.chips')!.textContent, /queued.md/);
-    assert.ok(f.document.querySelector('.chips .chip-remove'));
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('修改佇列的中文組字與背景更新保留同一輸入框，不會誤存未完成文字', async () => {
-  const f = queueFixture();
-  try {
-    f.edit(); const input = f.input(); input.focus();
-    input.dispatchEvent(new f.window.CompositionEvent('compositionstart'));
-    input.value = '中文組字中'; input.dispatchEvent(new f.window.InputEvent('input', { isComposing: true }));
-    f.transcript.usage.contextTokens++; f.updateTranscript();
-    assert.ok(f.input() === input && f.document.activeElement === input);
-    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true }));
-    f.document.querySelector<DOMButton>('.send-button')!.click();
-    assert.equal(f.sent.filter((message) => message.type === 'send' || message.type === 'updateQueued').length, 0);
-    input.dispatchEvent(new f.window.CompositionEvent('compositionend'));
-    input.value = '中文修改完成'; input.dispatchEvent(new f.window.InputEvent('input', { isComposing: false }));
-    await new Promise((resolve) => f.window.setTimeout(resolve, 10));
-    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
-    assert.equal(f.sent.find((message) => message.type === 'updateQueued')?.text, '中文修改完成');
   } finally { await f.window.happyDOM.close(); }
 });
 
@@ -320,24 +262,6 @@ test('模型/effort 選單在背景用量更新重新繪製後保持開啟，不
   } finally { await f.window.happyDOM.close(); }
 });
 
-test('切換 pane 後，各自保留佇列修改內容與原本草稿', async () => {
-  const f = queueFixture();
-  try {
-    const input = f.input(); input.value = '第一個 pane 的草稿'; input.dispatchEvent(new f.window.Event('input')); f.edit();
-    input.value = '第一個 pane 的修改'; input.dispatchEvent(new f.window.Event('input'));
-    f.emit({ type: 'openedPane', paneId: 'wE:p2' });
-    f.emit({ type: 'transcript', transcript: { ...structuredClone(f.transcript), paneId: 'wE:p2' } });
-    assert.equal(f.input().value, '');
-    assert.ok(f.document.querySelector('.send-button .icon-send'));
-    f.emit({ type: 'openedPane', paneId: f.paneId });
-    assert.equal(f.input().value, '第一個 pane 的修改');
-    assert.doesNotMatch(f.document.querySelector('.composer-mode')!.textContent, /已送出或移除/);
-    f.updateTranscript();
-    f.document.querySelector<DOMButton>('button[aria-label="取消修改"]')!.click();
-    assert.equal(f.input().value, '第一個 pane 的草稿');
-  } finally { await f.window.happyDOM.close(); }
-});
-
 test('中文組字期間，背景用量更新不會更換輸入框或中斷焦點', async () => {
   const f = fixture();
   try {
@@ -363,50 +287,6 @@ test('其他 agent 更新時，保留目前輸入框、草稿、選取位置與�
   } finally { await f.window.happyDOM.close(); }
 });
 
-test('組字完成後套用延後的佇列更新，保留最後確認的中文字', async () => {
-  const f = fixture();
-  try {
-    const input = f.input(); input.focus();
-    input.dispatchEvent(new f.window.CompositionEvent('compositionstart'));
-    input.value = '輸入中'; input.dispatchEvent(new f.window.InputEvent('input', { isComposing: true }));
-    f.transcript.queue = [{ id: 1, text: '下一則', attachments: [] }]; f.updateTranscript();
-    input.dispatchEvent(new f.window.CompositionEvent('compositionend'));
-    input.value = '中文輸入完成'; input.dispatchEvent(new f.window.InputEvent('input', { isComposing: false }));
-    await new Promise((resolve) => f.window.setTimeout(resolve, 20));
-    assert.ok(f.input() === input);
-    assert.equal(input.value, '中文輸入完成');
-    assert.equal(f.document.querySelectorAll('.queue-item').length, 1);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('閱讀歷史訊息時，背景更新不會把捲動位置跳回頂端或底端', async () => {
-  const f = fixture();
-  try {
-    f.messages().scrollTop = 200; f.messages().dispatchEvent(new f.window.Event('scroll'));
-    f.updateState();
-    assert.equal(f.messages().scrollTop, 200);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('跟隨最新訊息時，先更新佇列高度，再對齊訊息底端', async () => {
-  const f = fixture();
-  try {
-    f.messages().scrollTop = 600; f.messages().dispatchEvent(new f.window.Event('scroll'));
-    f.transcript.queue = [{ id: 1, text: '下一則', attachments: [] }];
-    f.updateTranscript();
-    assert.equal(f.messages().scrollTop, 620);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('重複的對話快照不會重建既有訊息', async () => {
-  const f = fixture();
-  try {
-    const turn = f.messages().firstElementChild;
-    f.updateTranscript();
-    assert.ok(f.messages().firstElementChild === turn);
-  } finally { await f.window.happyDOM.close(); }
-});
-
 test('輸入法的 Enter 與 Tab 不會送出訊息或接受補全', async () => {
   const f = fixture();
   try {
@@ -419,14 +299,36 @@ test('輸入法的 Enter 與 Tab 不會送出訊息或接受補全', async () =>
   } finally { await f.window.happyDOM.close(); }
 });
 
-test('加入佇列使用紙飛機圖示，且維持 queue 送出模式', async () => {
+test('agent 工作時可用 Enter 直接送出，失敗保留草稿與附件', async () => {
   const f = fixture();
   try {
+    f.emit({ type: 'attachments', paneId: f.paneId, paths: ['/tmp/test/input.md'] });
+    const input = f.input();
+    input.value = '下一則';
+    input.dispatchEvent(new f.window.Event('input'));
+    const enter = () => input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    enter();
+    enter();
+    const sends = () => f.sent.filter((message) => message.type === 'send');
+    assert.equal(sends().length, 1);
+    assert.equal(sends()[0].text, '下一則');
+    assert.deepEqual(structuredClone(sends()[0].attachments), ['/tmp/test/input.md']);
+    assert.equal('mode' in sends()[0], false);
+    assert.equal(f.document.querySelector('.queue-slot, .turn.pending'), null);
+
+    f.emit({ type: 'sendResult', paneId: f.paneId, requestId: sends()[0].requestId, error: '暫時無法送出' });
+    assert.equal(input.value, '下一則');
+    assert.match(f.document.querySelector('.chips')!.textContent, /input.md/);
+    assert.match(f.document.querySelector('.composer-error')!.textContent, /暫時無法送出/);
     const button = f.document.querySelector<DOMButton>('button.send-button')!;
+    assert.equal(button.getAttribute('aria-label'), '送出');
     assert.ok(button.querySelector('.icon-send'));
-    assert.equal(button.getAttribute('aria-label'), '加入佇列');
-    const input = f.input(); input.value = '下一則'; input.dispatchEvent(new f.window.Event('input')); button.click();
-    assert.equal(f.sent.find((message) => message.type === 'send')?.mode, 'queue');
+    button.click();
+    assert.equal(sends().length, 2);
+    f.emit({ type: 'conversationDraft', paneId: f.paneId, draft: { text: '', attachments: [] } });
+    f.emit({ type: 'sendResult', paneId: f.paneId, requestId: sends()[1].requestId });
+    assert.equal(input.value, '');
+    assert.equal(f.document.querySelector('.chips')!.textContent, '');
   } finally { await f.window.happyDOM.close(); }
 });
 
@@ -464,7 +366,14 @@ function collaborationFixture(language = 'zh-TW') {
     const element = f.document.querySelector<DOMTextArea>(selector)!;
     assert.ok(element); element.value = text; element.dispatchEvent(new f.window.Event('input')); return element;
   };
-  return { ...f, task, planner, worker, reviewer, emitTasks, click, button, edit };
+  const bookmark = () => {
+    click('.tool-button.trigger[aria-expanded]');
+    const item = Array.from(f.document.querySelectorAll('.action-command-item'))
+      .find((element) => /Bookmarks|書籤/.test(element.textContent));
+    assert.ok(item, '找不到書籤動作');
+    item.dispatchEvent(new f.window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  };
+  return { ...f, task, planner, worker, reviewer, emitTasks, click, button, edit, bookmark };
 }
 
 test('問題導覽維持同一範圍，agent 切換器只出現在對話', async () => {
@@ -483,14 +392,13 @@ test('問題導覽維持同一範圍，agent 切換器只出現在對話', async
     assert.equal(f.document.querySelector('main.task')!.getAttribute('data-page'), 'memory');
     f.click('[data-task-page="chat"]');
     f.click('[data-agent-pane="wE:p2"]');
-    f.emit({ type: 'transcript', transcript: { paneId: 'wE:p2', source: 'codex', messages: [{ role: 'assistant', text: '正在實作。' }] } });
-    assert.match(f.messages().textContent, /正在實作/);
+    assert.equal(f.sent.filter((msg) => msg.type === 'openPane').at(-1).paneId, 'wE:p2');
     f.click('[data-task-page="memory"]');
     assert.match(f.document.querySelector('.task-content')!.textContent, /Claude-mem #42/);
     assert.equal(f.document.querySelector('main.task')!.getAttribute('data-tab-id'), 'wE:t1');
 
     const other = { ...structuredClone(f.task), id: 'task-2', tabId: 'wE:t2', title: '另一個問題', requests: [], events: [], memoryReferences: [{ id: 99, title: '另一個問題的記憶', savedAt: '2026-01-01T10:03:00Z' }] };
-    f.state.tabs.push({ tabId: 'wE:t2', label: '另一個問題', number: 2, focused: false, status: 'idle', agents: [{ ...f.state.tabs[0].agents[2], paneId: 'wE:p4' }] });
+    f.state.tabs.push({ tabId: 'wE:t2', spaceId: 's1', label: '另一個問題', number: 2, focused: false, status: 'idle', agents: [{ ...f.state.tabs[0].agents[2], paneId: 'wE:p4' }] });
     f.updateState(); f.emitTasks([f.task, other]);
     f.emit({ type: 'navigate', view: 'history' });
     const row = Array.from(f.document.querySelectorAll<DOMButton>('.list .row')).find((item) => item.textContent.includes('另一個問題'))!;
@@ -503,7 +411,7 @@ test('問題導覽維持同一範圍，agent 切換器只出現在對話', async
 test('記憶草稿保留來源與編輯內容，只有真正回傳 memory ID 才成功', async () => {
   const f = collaborationFixture();
   try {
-    f.click('.save-message-memory');
+    f.bookmark();
     f.edit('#task-memory-title', '保留錯誤契約');
     const text = f.edit('#task-memory-text', '整理後的決策，不是原文。'); text.focus(); text.setSelectionRange(2, 5);
     f.updateState(); f.emitTasks();
@@ -612,7 +520,7 @@ test('尚未啟用規劃的問題也能保存記憶，協作入口要明確啟�
   try {
     f.task.enabled = false; f.task.requests = []; f.emitTasks();
     assert.match(f.document.querySelector('.task-planner')!.textContent, /尚未啟用/);
-    f.click('.save-message-memory');
+    f.bookmark();
     assert.ok(f.document.querySelector('.task-memory-editor'));
     f.click('[data-task-page="collaboration"]');
     assert.equal(f.document.querySelector('.task-dispatch-form'), null);
@@ -665,7 +573,7 @@ test('已關閉問題的歷史仍能讀取協作與記憶，沒有執行操作',
     f.emitTasks([f.task, archived, otherCheckout]);
     f.emit({ type: 'navigate', view: 'history' });
     assert.match(f.document.querySelector('.task-archive-list')!.textContent, /已結束的登入問題/);
-    assert.doesNotMatch(f.document.querySelector('.task-archive-list')!.textContent, /其他 worktree/);
+    assert.match(f.document.querySelector('.task-archive-list')!.textContent, /其他 worktree/);
     f.click('[data-archive-tab="wE:t-old"]');
     assert.match(f.document.querySelector('.task-planner')!.textContent, /已封存.*唯讀紀錄/);
     assert.equal(f.document.querySelector('.task-agents'), null);
@@ -678,24 +586,27 @@ test('已關閉問題的歷史仍能讀取協作與記憶，沒有執行操作',
   } finally { await f.window.happyDOM.close(); }
 });
 
-test('協作背景更新保留佇列編輯與附加檔案', async () => {
+test('送出期間切換 agent，舊 agent 的成功回應保留目前草稿', async () => {
   const f = collaborationFixture();
   try {
-    f.transcript.queue = [{ id: 17, text: '稍後執行', attachments: ['/tmp/original.ts'] }]; f.updateTranscript();
-    f.click('[aria-label="修改第 1 則佇列訊息"]');
-    const editor = f.input();
-    editor.value = '修改後的佇列內容'; editor.dispatchEvent(new f.window.Event('input')); editor.focus();
-    f.task.events.push({ id: 'later-event', type: 'state_changed', text: '另一個 worker 更新', at: '2026-01-01T10:06:00Z' });
-    f.emitTasks(); f.updateState();
-    assert.ok(f.input() === editor);
-    assert.equal(editor.value, '修改後的佇列內容');
-    f.document.querySelector<DOMButton>('.send-button')!.click();
-    assert.equal(f.sent.find((message) => message.type === 'updateQueued')?.text, '修改後的佇列內容');
-    f.emit({ type: 'queuedUpdated', paneId: f.paneId, id: 17 });
-    f.emit({ type: 'attachments', paneId: f.paneId, paths: ['/tmp/prompt.md'] });
-    assert.match(f.document.querySelector('.chips')!.textContent, /prompt.md/);
-    f.updateState(); f.emitTasks();
-    assert.match(f.document.querySelector('.chips')!.textContent, /prompt.md/);
+    const oldInput = f.input();
+    oldInput.value = '送至第一個 agent';
+    oldInput.dispatchEvent(new f.window.Event('input'));
+    f.click('.send-button');
+    const message = f.sent.find(({ type }) => type === 'send');
+    f.emit({ type: 'openedPane', paneId: 'wE:p2' });
+    const nextInput = f.input();
+    nextInput.value = '第二個 agent 的草稿';
+    nextInput.dispatchEvent(new f.window.Event('input'));
+    nextInput.focus();
+    f.emitTasks();
+    f.emit({ type: 'conversationDraft', paneId: f.paneId, draft: { text: '' } });
+    f.emit({ type: 'sendResult', paneId: f.paneId, requestId: message.requestId });
+    assert.equal(f.input(), nextInput);
+    assert.equal(f.document.activeElement, nextInput);
+    assert.equal(nextInput.value, '第二個 agent 的草稿');
+    f.emit({ type: 'openedPane', paneId: f.paneId });
+    assert.equal(f.input().value, '');
   } finally { await f.window.happyDOM.close(); }
 });
 
@@ -785,8 +696,8 @@ test('English display language localizes navigation, accessibility and memory co
   try {
     assert.deepEqual(Array.from(f.document.querySelectorAll('.task-page-item')).map((item) => item.textContent), ['Chat', 'Collaboration', 'Memory']);
     assert.equal(f.input().getAttribute('aria-label'), 'Message');
-    assert.match(f.input().placeholder, /Working: Enter to queue/);
-    assert.equal(f.document.querySelector('.send-button')!.getAttribute('aria-label'), 'Queue message');
+    assert.match(f.input().placeholder, /Enter to send/);
+    assert.equal(f.document.querySelector('.send-button')!.getAttribute('aria-label'), 'Send');
     assert.match(f.document.querySelector('.task-planner')!.textContent, /Planner: Claude/);
     f.click('[data-task-page="chat"]');
     assert.match(f.document.querySelector('[data-agent-pane="wE:p2"]')!.textContent, /Running/);
@@ -794,8 +705,7 @@ test('English display language localizes navigation, accessibility and memory co
 
     const original = '取消 / Save as memory / {0} / /專案/auth.ts';
     f.transcript.messages = [{ role: 'assistant', text: original }]; f.updateTranscript();
-    assert.equal(f.document.querySelector('.assistant-message')?.textContent?.includes(original) ?? f.messages().textContent.includes(original), true);
-    f.button('Save as memory').click();
+    f.bookmark();
     assert.equal(f.document.querySelector('#task-memory-title')!.getAttribute('aria-label'), 'Memory title');
     assert.equal(f.document.querySelector<DOMTextArea>('#task-memory-text')!.value, original);
     f.state.claudeMemEnabled = true; f.updateState();
@@ -827,7 +737,7 @@ test('webview uses the host language rather than navigator language and falls ba
     try {
       assert.equal(f.document.querySelector('[data-task-page="chat"]')!.textContent, 'Chat', `fallback for ${language}`);
       assert.equal(f.input().getAttribute('aria-label'), 'Message');
-      assert.equal(f.document.querySelector('[title="Scroll to latest message"]') !== null, true);
+      assert.ok(f.document.querySelector('[aria-label="Terminal (read-only mirror)"]'));
     } finally { await f.window.happyDOM.close(); }
   }
   for (const language of ['zh-Hant', 'zh-HK']) {
@@ -857,199 +767,6 @@ test('persisted system messages render in the current language without translati
     } finally { await f.window.happyDOM.close(); }
   }
 });
-test('chat 的佇列編輯、工具紀錄、驗證提示與可存取標籤使用目前語言', async () => {
-  for (const language of ['en-US', 'zh-TW']) {
-    const english = language === 'en-US';
-    const f = fixture(language);
-    try {
-      f.transcript.messages = [
-        { role: 'user', text: '使用者的原文 {0}' },
-        { role: 'tool', tool: 'Bash', text: '工具原文' },
-        { role: 'tool', tool: 'Read', text: '/tmp/中文路徑' },
-        { role: 'assistant', text: '助理的原文 {0}' },
-      ];
-      f.transcript.queue = [{ id: 7, text: '佇列的原文 {0}', attachments: [] }]; f.updateTranscript();
-      assert.equal(f.document.querySelector('.turn-log > summary .tool-count')!.textContent, english ? 'Thinking…' : '思考中…');
-      f.state.tabs[0].agents[0].status = 'idle'; f.updateState();
-      assert.equal(f.document.querySelector('.turn-log > summary .tool-count')!.textContent, english ? 'Thought · 2 steps' : '已思考 · 2 個步驟');
-      assert.equal(f.document.querySelector('.tool-command-group > summary')!.textContent, english ? 'Ran commands Read files · 2 steps' : '執行了指令 已讀取檔案 · 2 個步驟');
-      f.transcript.messages[0].timestamp = 1000; f.transcript.messages[3].timestamp = 5000; f.updateTranscript();
-      assert.equal(f.document.querySelector('.turn-log > summary .tool-count')!.textContent, english ? 'Processed in 4s · 2 steps' : '處理耗時 4s · 2 個步驟');
-      assert.match(f.messages().textContent, /使用者的原文 \{0\}/);
-      assert.match(f.messages().textContent, /助理的原文 \{0\}/);
-      const label = english ? 'Edit queued message 1' : '修改第 1 則佇列訊息';
-      f.document.querySelector<DOMButton>(`button[aria-label="${label}"]`)!.click();
-      assert.equal(f.document.querySelector('.queue-edit-heading label')!.textContent, label);
-      assert.equal(f.input().value, '佇列的原文 {0}');
-      assert.equal(f.input().placeholder, english ? 'Edit queued message (Enter to save, Shift+Enter for a new line)' : '修改佇列訊息（Enter 儲存，Shift+Enter 換行）');
-      assert.equal(f.document.querySelector('.send-button')!.getAttribute('aria-label'), english ? 'Save changes' : '儲存修改');
-      f.input().value = ''; f.input().dispatchEvent(new f.window.Event('input'));
-      f.document.querySelector<DOMButton>('.send-button')!.click();
-      assert.equal(f.document.querySelector('.queue-edit-error')!.textContent, english ? 'Enter a message.' : '請輸入訊息。');
-      if (english) assert.doesNotMatch(f.document.querySelector('.composer-mode')!.textContent, /\p{Script=Han}/u);
-      f.transcript.queue = []; f.updateTranscript();
-      assert.equal(f.document.querySelector('.queue-edit-help')!.textContent, english ? 'This message has been sent or removed. Your edits are still in the composer.' : '這則訊息已送出或移除。修改內容仍保留在輸入框。');
-      assert.ok(f.document.querySelector(`button[aria-label="${english ? 'Keep as new message' : '保留為新訊息'}"]`));
-    } finally { await f.window.happyDOM.close(); }
-  }
-});
-
-test('使用者與助理訊息都能保存記憶，並保留正確的原始訊息索引', async () => {
-  const f = collaborationFixture('en-US');
-  try {
-    f.transcript.messages = [
-      { role: 'user', text: '保存這段使用者原文。' },
-      { role: 'tool', tool: 'Bash', text: 'pwd' },
-      { role: 'assistant', text: '保存這段助理原文。' },
-    ]; f.updateTranscript();
-    for (const [selector, index] of [['.turn.user', 0], ['.turn.assistant', 2]] as const) {
-      f.click(`${selector} .save-message-memory`);
-      f.state.claudeMemEnabled = true; f.updateState();
-      f.click('#task-memory-claude-mem');
-      f.button('Save to Claude-mem').click();
-      const saved = f.sent.filter((message) => message.type === 'saveTaskMemory').at(-1);
-      assert.equal(saved.source.messageIndex, index);
-      assert.equal(saved.source.text, f.transcript.messages[index].text);
-      f.emit({ type: 'taskOperation', kind: 'memory', tabId: f.task.tabId, operationId: saved.operationId, memoryId: 100 + index });
-    }
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('規劃者在中文組字期間轉為唯讀時，鍵盤與表單都不可送出佇列修改', async () => {
-  const f = collaborationFixture();
-  try {
-    f.transcript.queue = [{ id: 7, text: '保留這則佇列', attachments: [] }]; f.updateTranscript();
-    f.click('[aria-label="修改第 1 則佇列訊息"]');
-    const input = f.input(); input.dispatchEvent(new f.window.CompositionEvent('compositionstart'));
-    input.value = '正在組字'; input.dispatchEvent(new f.window.InputEvent('input', { isComposing: true }));
-    f.task.status = 'handoff_pending'; f.emitTasks();
-    input.dispatchEvent(new f.window.CompositionEvent('compositionend'));
-    input.value = '保留完成的中文修改'; input.dispatchEvent(new f.window.InputEvent('input', { isComposing: false }));
-    input.dispatchEvent(new f.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    f.document.querySelector('form.chat-input')!.dispatchEvent(new f.window.Event('submit', { bubbles: true, cancelable: true }));
-    assert.equal(f.sent.filter((message) => message.type === 'send' || message.type === 'updateQueued').length, 0);
-    await new Promise((resolve) => f.window.setTimeout(resolve, 10));
-    assert.equal(input.disabled, true);
-    assert.equal(input.value, '保留完成的中文修改');
-    assert.ok(Array.from(f.document.querySelectorAll<DOMButton>('.composer button')).every((button) => button.disabled));
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('工作中手動展開執行紀錄，完成後自動摺疊，並保留一般回覆', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [
-      { role: 'user', text: '上一個任務', timestamp: 1_000_000 },
-      { role: 'tool', tool: 'Bash', text: 'pwd', timestamp: 1_003_000 },
-      { role: 'assistant', text: '上一個任務完成。', timestamp: 1_008_000 },
-      { role: 'user', text: '執行測試', timestamp: 2_000_000 },
-      { role: 'tool', tool: 'Bash', text: 'npm test', timestamp: 2_030_000 },
-      { role: 'tool', tool: 'Bash', text: 'npm run typecheck', timestamp: 2_132_000 },
-      { role: 'assistant', text: '測試全部通過。', timestamp: 2_132_000 },
-    ];
-    f.updateTranscript();
-    let groups = f.document.querySelectorAll<DOMDetails>('.turn-log');
-    assert.equal(groups.length, 2);
-    assert.equal(f.document.querySelector('.thinking'), null, '已有思考中標題時不重複顯示最底下的工作中');
-    assert.equal(groups[0].open, false, '歷史回合保持摺疊');
-    assert.equal(groups[1].open, false, '沿用工具區塊預設摺疊的樣式');
-    assert.match(groups[0].querySelector('summary')!.textContent, /8s/);
-    groups[1].open = true;
-    const cmdGroup = groups[1].querySelector<DOMDetails>('.tool-command-group')!;
-    assert.ok(cmdGroup, '外層執行紀錄內包含指令摺疊區塊');
-    assert.equal(cmdGroup.open, false, '內層指令區塊預設摺疊');
-    cmdGroup.open = true;
-    assert.equal(groups[1].querySelectorAll('.tool').length, 2);
-    assert.match(groups[1].querySelector('summary')!.textContent, /2m 12s/);
-    assert.match(cmdGroup.querySelector('summary')!.textContent, /執行了指令/);
-    f.state.tabs[0].agents[0].status = 'done'; f.updateState();
-    groups = f.document.querySelectorAll<DOMDetails>('.turn-log');
-    assert.match(groups[1].querySelector('summary')!.textContent, /2/);
-    assert.ok(Array.from(groups).every((group) => !group.open));
-    const final = Array.from(f.document.querySelectorAll('.markdown')).find((node) => node.textContent === '測試全部通過。');
-    assert.ok(final && !final.closest('details'), '一般回覆不在摺疊區內');
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('等待確認時保留執行紀錄，結束工作後才摺疊', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [{ role: 'tool', tool: 'Bash', text: 'npm test' }]; f.updateTranscript();
-    f.document.querySelector<DOMDetails>('.turn-log')!.open = true;
-    f.state.tabs[0].agents[0].status = 'blocked'; f.updateState();
-    assert.equal(f.document.querySelector<DOMDetails>('.turn-log')!.open, true);
-    f.state.tabs[0].agents[0].status = 'idle'; f.updateState();
-    assert.equal(f.document.querySelector<DOMDetails>('.turn-log')!.open, false);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('手動開關執行紀錄後，新增內容與背景更新保留選擇及焦點', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [{ role: 'tool', tool: 'Bash', text: 'npm test' }]; f.updateTranscript();
-    f.document.querySelector<DOMDetails>('.turn-log')!.open = true;
-    f.transcript.messages.push({ role: 'tool', tool: 'Bash', text: 'npm run typecheck' }); f.updateTranscript();
-    assert.equal(f.document.querySelector<DOMDetails>('.turn-log')!.open, true);
-    f.state.tabs[0].agents[0].status = 'idle'; f.updateState();
-    const group = f.document.querySelector<DOMDetails>('.turn-log')!;
-    group.open = true; group.querySelector<DOMElement>('summary')!.focus();
-    f.transcript.messages.push({ role: 'assistant', text: '驗證完成。' }); f.updateTranscript();
-    const updated = f.document.querySelector<DOMDetails>('.turn-log')!;
-    assert.equal(updated.open, true, '完成後手動展開不可被背景更新關閉');
-    assert.ok(f.document.activeElement === updated.querySelector('summary'));
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('新回合預設摺疊，完成時只收合目前回合，保留手動展開的歷史紀錄', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [{ role: 'user', text: '第一個任務' }, { role: 'tool', tool: 'Bash', text: 'npm test' }]; f.updateTranscript();
-    f.state.tabs[0].agents[0].status = 'idle'; f.updateState();
-    f.document.querySelector<DOMDetails>('.turn-log')!.open = true;
-    f.state.tabs[0].agents[0].status = 'working'; f.updateState();
-    f.transcript.messages.push({ role: 'user', text: '第二個任務' }, { role: 'tool', tool: 'Bash', text: 'npm test' }); f.updateTranscript();
-    const groups = f.document.querySelectorAll<DOMDetails>('.turn-log');
-    assert.equal(groups[0].open, true);
-    assert.equal(groups[1].open, false);
-    groups[1].open = true;
-    f.state.tabs[0].agents[0].status = 'idle'; f.updateState();
-    const finished = f.document.querySelectorAll<DOMDetails>('.turn-log');
-    assert.equal(finished[0].open, true);
-    assert.equal(finished[1].open, false);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('不同工具區段維持原本順序，內層摺疊指令，最後回覆與終端機畫面不會被摺疊', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [
-      { role: 'tool', tool: 'Bash', text: 'pwd' },
-      { role: 'assistant', text: '接著執行測試。' },
-      { role: 'tool', tool: 'Bash', text: 'npm test' },
-      { role: 'terminal', text: '終端機畫面' },
-      { role: 'assistant', text: '完成。' },
-    ]; f.updateTranscript();
-    const content = f.document.querySelector('.turn.assistant .content')!;
-    assert.deepEqual(Array.from(content.querySelectorAll(':scope > :not(.message-actions)')).map((node) => node.classList.contains('turn-log') ? 'turn-log' : node.className), ['turn-log', 'terminal', 'markdown']);
-    const log = content.querySelector('.turn-log-body')!;
-    assert.deepEqual(Array.from(log.querySelectorAll(':scope > :not(.message-actions)')).map((node) => node.classList.contains('tool-command-group') ? 'tool-group' : node.className), ['tool-group', 'markdown', 'tool-group']);
-    assert.equal(content.querySelector(':scope > .markdown')!.closest('details'), null);
-    assert.equal(f.document.querySelector('.terminal')!.closest('details'), null);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('暫時無法取得 agent 狀態時，不會誤判工作已完成', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [{ role: 'tool', tool: 'Bash', text: 'npm test' }]; f.updateTranscript();
-    f.document.querySelector<DOMDetails>('.turn-log')!.open = true;
-    f.state.tabs[0].agents[0].status = 'unknown'; f.updateState();
-    assert.equal(f.document.querySelector<DOMDetails>('.turn-log')!.open, true);
-    f.state.tabs[0].agents[0].status = 'done'; f.updateState();
-    assert.equal(f.document.querySelector<DOMDetails>('.turn-log')!.open, false);
-  } finally { await f.window.happyDOM.close(); }
-});
-
 test('問題內容改為下拉選單：點按鈕展開，點外面關閉；對話回到 agent 清單', async () => {
   const f = collaborationFixture();
   try {
@@ -1070,38 +787,6 @@ test('問題內容改為下拉選單：點按鈕展開，點外面關閉；對�
     assert.equal(f.input(), null);
     f.click('[data-agent-pane="wE:p2"]');
     assert.equal(f.document.querySelector('main.task')!.getAttribute('data-pane-id'), 'wE:p2');
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('使用者訊息中的附加檔案與圖片路徑顯示為與輸入框相同的檔案標籤', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [
-      { role: 'user', text: '修正這個畫面\n\n@"/Users/user/Desktop/截圖 2026-11-26 凌晨1.58.50.png"' },
-    ];
-    f.updateTranscript();
-    const bubble = f.document.querySelector('.turn.user .bubble')!;
-    const chip = bubble.querySelector('.bubble-chips .chip')!;
-    assert.ok(chip, '對話泡泡內顯示檔案 chip');
-    assert.equal(chip.querySelector('.chip-text')!.textContent, '截圖 2026-11-26 凌晨1.58.50.png');
-    assert.equal(bubble.querySelector('.bubble-text')!.textContent, '修正這個畫面');
-    assert.doesNotMatch(bubble.textContent!, /@"\/Users/);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('思考中秒數每秒自動遞增更新，不需切換頁面', async () => {
-  const f = fixture();
-  try {
-    const start = Date.now() - 2000;
-    f.transcript.messages = [
-      { role: 'user', text: '執行長任務', timestamp: start },
-      { role: 'tool', tool: 'Bash', text: 'sleep 5', timestamp: start + 1000 },
-    ];
-    f.updateTranscript();
-    const count = () => f.document.querySelector('.turn-log.active > summary > .tool-count')!.textContent!;
-    assert.match(count(), /思考中… [23]s/);
-    await new Promise((resolve) => f.window.setTimeout(resolve, 1100));
-    assert.match(count(), /思考中… [34]s/);
   } finally { await f.window.happyDOM.close(); }
 });
 
@@ -1215,7 +900,7 @@ test('未啟用外部整合時可保存本機記憶，失敗保留草稿，成�
     const f = collaborationFixture(language);
     try {
       f.task.enabled = false; f.emitTasks();
-      f.click('.save-message-memory');
+      f.bookmark();
       assert.equal(f.document.querySelector('.task-memory-destination'), null);
       assert.doesNotMatch(f.document.querySelector('.task-memory-editor')!.textContent, /Claude-mem/);
       assert.equal(f.document.querySelector('.task-save-memory')!.textContent, language === 'en' ? 'Save locally' : '保存至本機');
@@ -1251,7 +936,7 @@ test('啟用外部整合後仍預設本機，只有明確選擇目的地才送�
   const f = collaborationFixture('en');
   try {
     f.state.claudeMemEnabled = true; f.updateState();
-    f.click('.save-message-memory');
+    f.bookmark();
     const local = f.document.querySelector<DOMInput>('#task-memory-local')!;
     const external = f.document.querySelector<DOMInput>('#task-memory-claude-mem')!;
     assert.ok(local.checked);
@@ -1290,150 +975,24 @@ test('本機與舊外部記憶在封存歷史中保留內容且不可刪除', as
   } finally { await f.window.happyDOM.close(); }
 });
 
-test('Agent 回覆的 Markdown table 渲染為 HTML 表格並支援對齊與行內格式', async () => {
-  const f = fixture();
+test('transcriptPatch 更新書籤來源並在缺號時要求完整快照', async () => {
+  const f = collaborationFixture();
   try {
-    f.state.tabs[0].agents[0].status = 'idle';
-    f.updateState();
-    f.transcript.messages = [
-      {
-        role: 'assistant',
-        text: [
-          '以下是比較結果：',
-          '',
-          '| 功能 | 狀態 | 數量 |',
-          '| :--- | :---: | ---: |',
-          '| **表格渲染** | `完成` | 10 |',
-          '| 跳脫 \\| 字元 | `a|b` | 20 |',
-        ].join('\n'),
-      },
-    ];
+    f.transcript.messages = [{ id: 'a1', role: 'assistant', text: '原本的回覆' }];
     f.updateTranscript();
-    const table = f.messages().querySelector('.markdown .table-wrap table')!;
-    assert.ok(table, '渲染出 <table> 元素');
-    const ths = Array.from(table.querySelectorAll('thead th'));
-    assert.deepEqual(ths.map((th) => th.textContent), ['功能', '狀態', '數量']);
-    assert.equal(ths[0].getAttribute('style'), 'text-align:left');
-    assert.equal(ths[1].getAttribute('style'), 'text-align:center');
-    assert.equal(ths[2].getAttribute('style'), 'text-align:right');
-    const tds = Array.from(table.querySelectorAll('tbody td'));
-    assert.equal(tds.length, 6);
-    assert.ok(tds[0].querySelector('strong'), '支援儲存格內粗體');
-    assert.equal(tds[1].querySelector('code')?.textContent, '完成');
-    assert.equal(tds[3].textContent, '跳脫 | 字元');
-    assert.equal(tds[4].querySelector('code')?.textContent, 'a|b', '行內程式碼中的 | 不會切斷儲存格');
+    const input = f.input();
+    f.emit({ type: 'transcriptPatch', paneId: f.paneId, revision: 1,
+      updateLast: { id: 'a1', role: 'assistant', text: '完成的回覆' } });
+    f.emit({ type: 'transcriptPatch', paneId: f.paneId, revision: 3,
+      append: [{ id: 'a2', role: 'assistant', text: '缺號的回覆' }] });
+    assert.equal(f.sent.filter(({ type }) => type === 'openPane').length, 2);
+    assert.equal(f.input(), input);
+    f.bookmark();
+    assert.equal(f.document.querySelector<DOMTextArea>('#task-memory-text')!.value, '完成的回覆');
   } finally { await f.window.happyDOM.close(); }
 });
 
-test('transcriptPatch 增量 append/updateLast/meta 保留既有 DOM 節點，不整棵重建', async () => {
-  const f = fixture();
-  try {
-    f.state.presets = [{ id: 'claude', label: 'Claude', models: ['opus', 'sonnet'], efforts: ['high', 'max'], canSwitchModel: true, canSwitchEffort: true }];
-    f.state.tabs[0].agents[0].presetId = 'claude';
-    f.updateState();
-    f.transcript.messages = [
-      { id: 'u1', role: 'user', text: '第一題' },
-      { id: 'a1', role: 'assistant', text: '第一段回覆' },
-    ];
-    f.updateTranscript();
-
-    const firstExchange = f.messages().querySelector('.exchange')!;
-    const firstUserTurn = firstExchange.querySelector('.turn.user')!;
-    const firstAssistantTurn = firstExchange.querySelector('.turn.assistant')!;
-    const firstMarkdown = firstAssistantTurn.querySelector('.markdown')!;
-
-    // 1. updateLast：原地修補最後一則助理回覆，連同 .markdown 節點本身都保留。
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 1,
-      updateLast: { id: 'a1', role: 'assistant', text: '第一段回覆\n\n第二段串流' },
-    });
-    assert.ok(f.messages().querySelector('.exchange') === firstExchange, 'updateLast 保留 .exchange');
-    assert.ok(f.messages().querySelector('.turn.user') === firstUserTurn, 'updateLast 保留 .turn.user');
-    assert.ok(f.messages().querySelector('.turn.assistant') === firstAssistantTurn, 'updateLast 保留 .turn.assistant');
-    assert.ok(f.messages().querySelector('.markdown') === firstMarkdown, 'updateLast 原地更新 .markdown');
-    assert.match(firstMarkdown.textContent!, /第二段串流/);
-
-    // 2. append：追加新回合時，舊回合所有節點完全保留。
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 2,
-      append: [
-        { id: 'u2', role: 'user', text: '第二題' },
-        { id: 'a2', role: 'assistant', text: '第二題的回覆' },
-      ],
-    });
-    const exchanges = f.messages().querySelectorAll('.exchange');
-    assert.equal(exchanges.length, 2);
-    assert.ok(exchanges[0] === firstExchange, 'append 保留既有 .exchange');
-    assert.ok(exchanges[0].querySelector('.turn.user') === firstUserTurn, 'append 保留既有 .turn.user');
-    assert.ok(exchanges[0].querySelector('.turn.assistant') === firstAssistantTurn, 'append 保留既有 .turn.assistant');
-    assert.ok(exchanges[0].querySelector('.markdown') === firstMarkdown, 'append 保留既有 .markdown');
-    assert.match(exchanges[1].textContent!, /第二題的回覆/);
-
-    // 3. meta：僅更新用量時，工具列與已開啟的 model 下拉選單不被重建。
-    f.document.querySelector<DOMButton>('.chip-picker')!.click();
-    const pickerWrap = f.document.querySelector('.chip-picker-wrap')!;
-    assert.ok(f.document.querySelector('.picker-menu'), '下拉選單已開啟');
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 3,
-      meta: { usage: { contextTokens: 4200, contextWindow: 100_000 } },
-    });
-    assert.ok(f.document.querySelector('.chip-picker-wrap') === pickerWrap, '僅用量 patch 不重建工具列');
-    assert.ok(f.document.querySelector('.picker-menu'), '僅用量 patch 不關閉下拉選單');
-
-    // 4. 過時 revision 應被忽略。
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 2,
-      append: [{ id: 'stale', role: 'assistant', text: '不應出現' }],
-    });
-    assert.doesNotMatch(f.messages().textContent!, /不應出現/);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('transcriptPatch 缺號或 updateLast id 失配時不覆蓋原訊息，並向 host 要求新快照', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [
-      { id: 'u1', role: 'user', text: '問題一' },
-      { id: 'a1', role: 'assistant', text: '原本末則回覆' },
-    ];
-    f.updateTranscript();
-    f.sent.length = 0;
-
-    // 缺號（lastRevision=0，直接收到 rev 2）：不可覆蓋末則，並要求 openPane 重送快照。
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 2,
-      updateLast: { id: 'a1', role: 'assistant', text: '跳號後的覆蓋' },
-    });
-    assert.match(f.messages().textContent!, /原本末則回覆/);
-    assert.doesNotMatch(f.messages().textContent!, /跳號後的覆蓋/);
-    assert.deepEqual(structuredClone(f.sent.filter((m) => m.type === 'openPane')), [{ type: 'openPane', paneId: f.paneId }]);
-
-    // 重送快照後，測試 rev 連續但 updateLast.id 與末則不符：同樣不覆蓋並要求新快照。
-    f.updateTranscript();
-    f.sent.length = 0;
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 1,
-      updateLast: { id: 'unknown-id', role: 'assistant', text: '錯誤目標覆蓋' },
-    });
-    assert.match(f.messages().textContent!, /原本末則回覆/);
-    assert.doesNotMatch(f.messages().textContent!, /錯誤目標覆蓋/);
-    assert.deepEqual(structuredClone(f.sent.filter((m) => m.type === 'openPane')), [{ type: 'openPane', paneId: f.paneId }]);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('transcriptPatch 以 null 清除確認畫面與終端機輸出（經 JSON 往返不殘留）', async () => {
+test('transcriptPatch 以 null 清除確認選項，鏡像仍保持訂閱', async () => {
   const f = fixture();
   try {
     f.state.tabs[0].agents[0].status = 'idle';
@@ -1441,7 +1000,6 @@ test('transcriptPatch 以 null 清除確認畫面與終端機輸出（經 JSON �
     f.transcript.dialog = [{ number: 1, text: 'Yes', highlighted: true }];
     f.transcript.dialogTitle = '權限確認';
     f.transcript.dialogQuestion = '允許執行嗎？';
-    f.transcript.screen = '❯ 1. Yes\n';
     f.updateTranscript();
     assert.ok(f.document.querySelector('.dialog-card'), '先顯示確認卡片');
 
@@ -1449,76 +1007,9 @@ test('transcriptPatch 以 null 清除確認畫面與終端機輸出（經 JSON �
       type: 'transcriptPatch',
       paneId: f.paneId,
       revision: 1,
-      meta: { dialog: null, dialogTitle: null, dialogQuestion: null, screen: null },
+      meta: { dialog: null, dialogTitle: null, dialogQuestion: null },
     }));
     f.emit(serialized);
     assert.equal(f.document.querySelector('.dialog-card'), null, 'null 清除後應移除確認卡片');
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('工具回合追加回覆與串流修補時保留既有 .turn.assistant 與 .turn-log 節點', async () => {
-  const f = fixture();
-  try {
-    f.transcript.messages = [
-      { id: 'u1', role: 'user', text: '跑一下測試' },
-      { id: 't1', role: 'tool', tool: 'Bash', text: 'npm test' },
-    ];
-    f.updateTranscript();
-
-    const turnEl = f.messages().querySelector('.turn.assistant')!;
-    const turnLog = turnEl.querySelector('.turn-log')!;
-    const cmdGroup = turnEl.querySelector('.tool-command-group')!;
-
-    // 追加工具後的助理回覆：外層 .turn.assistant、.turn-log 與 .tool-command-group 都保留原節點。
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 1,
-      append: [{ id: 'a1', role: 'assistant', text: '測試全部通過。' }],
-    });
-    assert.ok(f.messages().querySelector('.turn.assistant') === turnEl, '追加回覆保留既有 .turn.assistant');
-    assert.ok(f.messages().querySelector('.turn-log') === turnLog, '追加回覆保留既有 .turn-log');
-    assert.ok(f.messages().querySelector('.tool-command-group') === cmdGroup, '追加回覆保留既有 .tool-command-group');
-    const replyMd = turnEl.querySelector(':scope > .content > .markdown')!;
-    assert.ok(replyMd, '助理回覆顯示在摺疊區外');
-    assert.match(replyMd.textContent!, /測試全部通過。/);
-
-    // 繼續串流修補該回覆：連同 .markdown 本體也保留原節點。
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 2,
-      updateLast: { id: 'a1', role: 'assistant', text: '測試全部通過。\n\n共 219 項。' },
-    });
-    assert.ok(f.messages().querySelector('.turn.assistant') === turnEl);
-    assert.ok(f.messages().querySelector('.turn-log') === turnLog);
-    assert.ok(turnEl.querySelector(':scope > .content > .markdown') === replyMd);
-    assert.match(replyMd.textContent!, /共 219 項。/);
-  } finally { await f.window.happyDOM.close(); }
-});
-
-test('只收到佇列 meta patch 時，會同步移除已進入佇列的「傳送中」泡泡', async () => {
-  const f = fixture();
-  try {
-    f.state.tabs[0].agents[0].status = 'idle';
-    f.updateState();
-    f.transcript.messages = [{ id: 'a0', role: 'assistant', text: '準備好了。' }];
-    f.updateTranscript();
-
-    const input = f.input();
-    input.value = '稍後執行的指令';
-    input.dispatchEvent(new f.window.Event('input'));
-    f.document.querySelector<DOMButton>('button.send-button')!.click();
-    assert.ok(f.messages().querySelector('.turn.user.pending'), '送出後先顯示傳送中泡泡');
-
-    // 後續只收到 meta.queue patch（沒有 append/updateLast）。
-    f.emit({
-      type: 'transcriptPatch',
-      paneId: f.paneId,
-      revision: 1,
-      meta: { queue: [{ id: 1, text: '稍後執行的指令', attachments: [] }] },
-    });
-    assert.equal(f.messages().querySelector('.turn.user.pending'), null, '進入佇列後應清除舊的傳送中泡泡');
-    assert.equal(f.document.querySelectorAll('.queue-item').length, 1);
   } finally { await f.window.happyDOM.close(); }
 });

@@ -46,6 +46,7 @@ interface LaunchOptions {
   cwd: string;
   label?: string;
   tabId?: string;
+  spaceId?: string;
   args?: string[];
   line?: string;
   agent?: string;
@@ -66,7 +67,7 @@ const agentAliases = new Map([
 const SESSION_LABEL = 'herdr-chat.session';
 const reportedStates = new Set(['idle', 'working', 'blocked', 'done', 'error']);
 
-function key(core: string, kind: 'terminal' | 'tab' | 'worktree', value: string): string {
+function key(core: string, kind: 'terminal' | 'tab' | 'worktree' | 'space', value: string): string {
   return `core:${encodeURIComponent(core)}:${kind}:${encodeURIComponent(value)}`;
 }
 
@@ -232,8 +233,9 @@ export class HerdrRuntime {
   }
 
   private async project(transport: HerdrClient, core: string, terminals: CoreTerminal[], roots: string[], spaces: DesktopSpace[], verified: boolean): Promise<Snapshot> {
-    const snapshot: Snapshot = { workspaces: [], tabs: [], panes: [], agents: [], desktop_authoritative: verified, desktop_tab_ids: [] };
+    const snapshot: Snapshot = { workspaces: [], spaces: [], tabs: [], panes: [], agents: [], desktop_authoritative: verified };
     const workspaces = new Map<string, Snapshot['workspaces'][number]>();
+    const spaceInfo = new Map<string, Snapshot['spaces'][number]>();
     const tabs = new Map<string, TabInfo>();
     const desktopTabs = new Map<string, DesktopTabTarget>();
     const desktopPanes = new Map<string, string>();
@@ -248,20 +250,23 @@ export class HerdrRuntime {
       return workspaces.get(id)!;
     };
     for (const space of [...spaces].sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)))) {
-      const root = checkoutFor(space.folder, roots);
-      if (!root) continue;
+      const root = path.resolve(space.folder);
       const workspace = workspaceFor(root, space.name || path.basename(root), Boolean(space.active));
       workspace.desktop = true;
+      const spaceId = key(core, 'space', space.id);
+      spaceInfo.set(space.id, {
+        space_id: spaceId, workspace_id: workspace.workspace_id, desktop_id: space.id,
+        label: space.name || path.basename(root), focused: Boolean(space.active),
+      });
       for (const tab of space.tabs) {
         if (typeof tab?.id !== 'string' || !Array.isArray(tab.terminals)) continue;
         const id = key(core, 'tab', tab.id);
         const focused = Boolean(tab.active && space.active);
         if (focused) workspace.active_tab_id = id;
-        tabs.set(id, { tab_id: id, workspace_id: workspace.workspace_id, label: tab.name || path.basename(root), number: tabs.size + 1, focused });
+        tabs.set(id, { tab_id: id, workspace_id: workspace.workspace_id, space_id: spaceId, label: tab.name || path.basename(root), number: tabs.size + 1, focused });
         grouping.set(id, { space: space.id, tab: tab.id });
         if (verified) {
           desktopTabs.set(id, { id: tab.id, spaceId: space.id });
-          snapshot.desktop_tab_ids!.push(id);
         }
         // Only visible leaf terminals are used as desktop pane targets.
         for (const terminal of tab.terminals) {
@@ -274,17 +279,17 @@ export class HerdrRuntime {
     const candidates = await Promise.all(terminals.map(async (terminal) => {
       if (!/^t[0-9a-z]+$/i.test(terminal.address) || terminal.state !== 'live' || !terminal.cwd) return undefined;
       const placement = layoutTerminals.get(terminal.address);
-      const labeledSpace = spaces.find((space) => space.id === terminal.labels['herdr.space']);
-      const layoutFolder = placement?.space.folder ?? labeledSpace?.folder;
-      const root = (layoutFolder && checkoutFor(layoutFolder, roots)) || checkoutFor(terminal.cwd, roots);
+      const space = spaceInfo.get(placement?.space.id ?? terminal.labels['herdr.space']);
+      const spaceRoot = space && workspaces.get(space.workspace_id)?.cwd;
+      const root = spaceRoot ?? checkoutFor(terminal.cwd, roots);
       if (!root) return undefined;
       const agent = agentFor(terminal);
       const session = await this.sessionFor(core, terminal, agent);
-      return { terminal, placement, root, agent: agent ?? session?.agent, session };
+      return { terminal, placement, space, root, agent: agent ?? session?.agent, session };
     }));
     for (const candidate of candidates) {
       if (!candidate) continue;
-      const { terminal, placement, root, agent, session } = candidate;
+      const { terminal, placement, space, root, agent, session } = candidate;
       const workspace = workspaceFor(root);
       const spaceLabel = terminal.labels['herdr.space'];
       const tabLabel = terminal.labels['herdr.tab'];
@@ -293,7 +298,7 @@ export class HerdrRuntime {
       if (spaceLabel && tabLabel && !grouping.has(tabId)) grouping.set(tabId, { space: spaceLabel, tab: tabLabel });
       if (!tabs.has(tabId)) {
         tabs.set(tabId, {
-          tab_id: tabId, workspace_id: workspace.workspace_id,
+          tab_id: tabId, workspace_id: workspace.workspace_id, space_id: space?.space_id,
           label: terminal.labels['herdr-chat.tab-name'] || terminal.name || terminal.title || terminal.address,
           focused: false, number: tabs.size + 1,
         });
@@ -320,6 +325,16 @@ export class HerdrRuntime {
     }
     snapshot.workspaces = [...workspaces.values()];
     snapshot.tabs = [...tabs.values()];
+    snapshot.spaces = [...spaceInfo.values()];
+    const standaloneWorkspaces = new Set(snapshot.tabs.filter((tab) => !tab.space_id).map((tab) => tab.workspace_id));
+    for (const workspace of snapshot.workspaces) {
+      if (!workspace.desktop || standaloneWorkspaces.has(workspace.workspace_id)) {
+        snapshot.spaces.push({
+          space_id: workspace.workspace_id, workspace_id: workspace.workspace_id,
+          label: workspace.desktop ? t('Ungrouped terminals') : workspace.label, focused: false,
+        });
+      }
+    }
     for (const tab of snapshot.tabs) tab.agent_status = statusOf(panesByTab.get(tab.tab_id) ?? []);
     if (transport !== this.core) throw new HerdrError('connection', t('The Herdr Core connection changed.'));
     this.spaces = spaces;
@@ -334,15 +349,22 @@ export class HerdrRuntime {
 
   async launch(options: LaunchOptions): Promise<string> {
     const transport = this.core;
-    await this.snapshot();
+    const snapshot = await this.snapshot();
     const core = (await transport.identify()).core.id;
     const cwd = path.resolve(options.cwd);
     const labels: Record<string, string> = {};
     const grouping = options.tabId ? this.grouping.get(options.tabId) : undefined;
-    const space = options.tabId ? grouping?.space : this.spaces.find((candidate) => path.resolve(candidate.folder) === cwd)?.id;
+    const destination = options.spaceId ? snapshot.spaces.find((space) => space.space_id === options.spaceId) : undefined;
+    if (options.spaceId && destination?.workspace_id !== key(core, 'worktree', cwd)) {
+      throw new HerdrError('not_found', t('This space is no longer available.'));
+    }
+    const space = options.tabId ? grouping?.space : options.spaceId
+      ? destination?.desktop_id
+      : this.spaces.find((candidate) => path.resolve(candidate.folder) === cwd)?.id;
     if (options.tabId) {
       const tab = this.tabs.get(options.tabId);
-      if (!tab || tab.workspace_id !== key(core, 'worktree', cwd)) throw new HerdrError('not_found', t('The requested tab is outside this worktree.'));
+      if (!tab || tab.workspace_id !== key(core, 'worktree', cwd)
+        || (options.spaceId && options.spaceId !== (tab.space_id ?? tab.workspace_id))) throw new HerdrError('not_found', t('The requested tab is outside this worktree.'));
     }
     if (space) {
       labels['herdr.space'] = space;
@@ -388,7 +410,6 @@ export class HerdrRuntime {
     await this.app.command('space.new', { folder: cwd, machine: '', name: label, focus: false });
   }
 
-  async focusTab(id: string): Promise<void> { await this.tabCommand(id, 'tab.select'); }
   async renameTab(id: string, name: string): Promise<void> {
     await this.snapshot();
     if (this.desktopTabs.has(id)) return this.tabCommand(id, 'tab.rename', { name }, false);
@@ -475,6 +496,8 @@ export class HerdrRuntime {
   async attach(id: string, request: AttachRequest): Promise<AttachStream> {
     const target = terminalTarget(id);
     const connection = await this.framedConnection();
+    const identity = await connection.ready();
+    if (identity.core.id !== target.core) throw new HerdrError('connection', t('The Herdr Core connection changed.'));
     return connection.attach(target.address, request);
   }
 
@@ -502,11 +525,19 @@ export class HerdrRuntime {
     const target = terminalTarget(id);
     const transport = this.core;
     await this.verifyAgent(transport, target, options);
+    // 切換 model/effort 只在 agent 就緒（idle 或 done）時才送出，避免打斷進行中的回合。
+    // 不再用 core 的 `if: 'idle'`，因為 native turn 剛結束（done）也應視為可切換。
+    if (options.idleOnly) {
+      const terminal = await transport.request<CoreTerminal>('terminal.get', { terminal: target.address }, 8000, target.core);
+      const state = runtimeStatus(terminal.status?.state);
+      if (state !== 'idle' && state !== 'done') {
+        throw new HerdrError('agent_busy', t('Wait until the agent is idle before switching model or effort.'));
+      }
+    }
     // Core can defer delivery while the desktop terminal contains a draft.
     const waitTime = options.wait ? Math.max(1, (options.timeoutMs ?? 180_000) / 1000) : undefined;
     const sent = await transport.request<{ status?: string | null; wait?: { status?: string | null; reason: string } | null }>('terminal.send', {
       terminal: target.address, text,
-      ...(options.idleOnly ? { if: 'idle' } : {}),
       ...(options.wait ? { wait: true, timeout: waitTime } : {}),
     }, (options.timeoutMs ?? (options.wait ? 180_000 : 0)) + 75_000, target.core);
     if (sent.wait?.reason === 'timeout' || sent.wait?.reason === 'not_started') {

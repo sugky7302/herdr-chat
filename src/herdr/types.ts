@@ -21,9 +21,18 @@ export interface WorkspaceInfo {
   pane_count?: number;
 }
 
+export interface SpaceInfo {
+  space_id: string;
+  workspace_id: string;
+  label: string;
+  focused: boolean;
+  desktop_id?: string;
+}
+
 export interface TabInfo {
   tab_id: string;
   workspace_id: string;
+  space_id?: string;
   label: string;
   number: number;
   focused: boolean;
@@ -57,11 +66,11 @@ export interface PaneInfo {
 
 export interface Snapshot {
   workspaces: WorkspaceInfo[];
+  spaces: SpaceInfo[];
   tabs: TabInfo[];
   panes: PaneInfo[];
   agents: PaneInfo[];
   desktop_authoritative?: boolean;
-  desktop_tab_ids?: string[];
   focused_workspace_id?: string;
   focused_tab_id?: string;
   focused_pane_id?: string;

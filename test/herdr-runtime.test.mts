@@ -139,6 +139,29 @@ if (process.argv[2] === 'ls') {
     await runtime.closePane(pi);
     assert.equal((await readFile(join(dir, 'kills'), 'utf8')).trim(), piPane?.terminal_id);
     assert.equal((await runtime.snapshot()).panes.some((candidate) => candidate.pane_id === pi), false);
+
+    const expanded = JSON.parse(await readFile(join(dir, 'data'), 'utf8'));
+    const otherPath = join(dir, 'another-project');
+    expanded.document.spaces.push(
+      { id: 's2', folder: worktree, name: 'Same checkout', tabs: [] },
+      {
+        id: 's3', folder: otherPath, name: 'Another project',
+        tabs: [{ id: 'b3', name: 'External task', root: { id: 'p3', content: { terminal: 't30' } } }],
+      },
+    );
+    expanded.terminals.push({
+      ...terminal, cwd: otherPath, address: 't30', labels: { 'herdr.space': 's3', 'herdr.tab': 'b3' },
+    });
+    await writeFile(join(dir, 'data'), JSON.stringify(expanded));
+    const multiSpace = await runtime.snapshot([worktree]);
+    assert.deepEqual(multiSpace.spaces.map((space) => space.label), ['Project', 'Same checkout', 'Another project']);
+    assert.equal(multiSpace.tabs.find((tab) => tab.label === 'External task')?.space_id, 'core:core-a:space:s3');
+    assert.ok(multiSpace.panes.some((item) => item.terminal_id === 't30'));
+    const newPane = await runtime.launch({ cwd: worktree, spaceId: 'core:core-a:space:s2' });
+    const updated = await runtime.snapshot();
+    const newTab = updated.panes.find((item) => item.pane_id === newPane)?.tab_id;
+    assert.equal(updated.tabs.find((item) => item.tab_id === newTab)?.space_id, 'core:core-a:space:s2');
+    await assert.rejects(runtime.launch({ cwd: worktree, spaceId: 'core:core-a:space:s3' }), { code: 'not_found' });
   } finally {
     runtime.dispose();
     await rm(dir, { recursive: true, force: true });

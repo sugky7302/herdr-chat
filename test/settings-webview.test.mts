@@ -15,7 +15,7 @@ function fixture(language = 'en') {
   document.documentElement.lang = language;
   document.body.innerHTML = '<div id="app"></div>';
   const sent: any[] = [];
-  const state: any = { connected: false, repoName: 'repo', worktrees: [], workspaceId: null, workspaceLabel: null, presets: [], tabs: [], error: 'Herdr unavailable' };
+  const state: any = { connected: false, repoName: 'repo', worktrees: [], workspaceId: null, workspaceLabel: null, spaces: [], presets: [], tabs: [], error: 'Herdr unavailable' };
   const snapshot: any = {
     scope: 'user', revision: 'revision-user-1', workspaceAvailable: true, workspaceLabel: '/repo', inherited: false,
     presets: [
@@ -210,7 +210,8 @@ test('skills show provenance and open only a host inventory ID; settings respect
 test('agent type is a dropdown and switching it shows that preset\'s models', async () => {
   const f = fixture();
   try {
-    Object.assign(f.state, { connected: true, workspaceId: 'w1', workspaceLabel: 'repo', error: null, presets: [
+    Object.assign(f.state, { connected: true, workspaceId: 'w1', workspaceLabel: 'repo', error: null,
+      spaces: [{ id: 's1', label: 'repo', cwd: '/repo', focused: true, desktop: true, projectWorktree: true }], presets: [
       { id: 'claude', label: 'Claude', models: ['opus', 'sonnet'], efforts: [], enabled: true },
       { id: 'pi', label: 'Pi', models: ['deepseek/deepseek-flash'], efforts: [], enabled: true },
     ] });
@@ -229,7 +230,8 @@ test('agent type is a dropdown and switching it shows that preset\'s models', as
 test('disabled presets are hidden when adding agents while enabled and terminal choices remain', async () => {
   const f = fixture();
   try {
-    Object.assign(f.state, { connected: true, workspaceId: 'w1', workspaceLabel: 'repo', error: null, presets: [
+    Object.assign(f.state, { connected: true, workspaceId: 'w1', workspaceLabel: 'repo', error: null,
+      spaces: [{ id: 's1', label: 'repo', cwd: '/repo', focused: true, desktop: true, projectWorktree: true }], presets: [
       { id: 'claude', label: 'Claude', models: [], efforts: [], enabled: true },
       { id: 'codex', label: 'Codex', models: [], efforts: [], enabled: false },
     ] });

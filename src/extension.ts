@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { getIntlLocale, setLocale, t } from './l10n.ts';
 import { Controller, describe } from './controller';
-import type { FromWebview, ToWebview } from './shared';
+import type { ConversationDraft, FromWebview, ToWebview } from './shared';
 import * as claudeUsage from './claudeUsage';
 import { createHash } from 'node:crypto';
 import { SettingsService } from './settings/service';
@@ -56,11 +56,25 @@ export async function deactivate(): Promise<void> {
   }
 }
 
+interface ConversationSurface {
+  readonly webview: vscode.Webview;
+  readonly visible: () => boolean;
+  readonly mirror: ReturnType<Controller['createTerminalMirror']>;
+  readonly editorPaneId?: string;
+  paneId: string | null;
+  stopTranscript?: () => void;
+  ready: boolean;
+  disposed: boolean;
+}
+
 class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   readonly controller: Controller;
   private readonly settings: SettingsService;
-  private view: vscode.WebviewView | undefined;
-  private webviewReady = false;
+  private sidebar?: ConversationSurface;
+  private readonly editors = new Map<string, vscode.WebviewPanel>();
+  private readonly surfaces = new Set<ConversationSurface>();
+  private readonly drafts = new Map<string, ConversationDraft>();
+  private collaborationState?: Extract<ToWebview, { type: 'collaborationState' }>;
   private settingsRequested = false;
   private disposal?: Promise<void>;
 
@@ -77,114 +91,202 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
   }
 
   dispose(): Promise<void> {
-    return this.disposal ??= Promise.resolve(this.controller.dispose());
+    if (this.disposal) return this.disposal;
+    for (const panel of this.editors.values()) panel.dispose();
+    for (const surface of this.surfaces) this.disposeSurface(surface);
+    this.disposal = this.controller.dispose();
+    return this.disposal;
   }
 
   post(message: ToWebview): void {
-    // 錯誤用 VS Code 的通知框顯示，不佔用側邊欄的空間。
     if (message.type === 'error') {
       void vscode.window.showErrorMessage(`herdr: ${message.text}`);
       return;
     }
-    void this.view?.webview.postMessage(message);
+    if (message.type === 'state' || message.type === 'collaborationState') {
+      if (message.type === 'collaborationState') this.collaborationState = message;
+      for (const surface of this.surfaces) this.postTo(surface, message);
+    } else if (this.sidebar) {
+      this.postTo(this.sidebar, message);
+    }
+  }
+
+  private postTo(surface: ConversationSurface, message: ToWebview): void {
+    if (surface.ready && !surface.disposed) void surface.webview.postMessage(message);
   }
 
   async openSettings(): Promise<void> {
     this.settingsRequested = true;
     await vscode.commands.executeCommand('herdr.chat.focus');
-    if (this.webviewReady && this.settingsRequested) {
+    if (this.sidebar?.ready && this.settingsRequested) {
       this.settingsRequested = false;
       this.post({ type: 'navigate', view: 'settings' });
     }
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
-    this.view = view;
-    this.webviewReady = false;
-    const dist = vscode.Uri.joinPath(this.context.extensionUri, 'dist');
-    view.webview.options = { enableScripts: true, localResourceRoots: [dist] };
-    view.webview.html = this.html(view.webview, dist);
-    view.webview.onDidReceiveMessage((message: FromWebview) => void this.handle(message));
-    view.onDidChangeVisibility(() => {
-      if (!view.visible) {
-        // 隱藏時釋放 framed 串流；重新可見時由 webview resubscribe。
-        this.controller.releaseTerminal();
-      } else {
-        this.post({ type: 'webviewVisible' });
-      }
-    });
+    if (this.sidebar) this.disposeSurface(this.sidebar);
+    const surface = this.createSurface(view.webview, () => view.visible);
+    this.sidebar = surface;
+    view.onDidChangeVisibility(() => this.updateVisibility(surface));
     view.onDidDispose(() => {
-      if (this.view === view) { this.view = undefined; this.webviewReady = false; }
-      // webview 被銷毀/隱藏時釋放終端機訂閱，避免主機端串流外洩。
-      this.controller.releaseTerminal();
+      if (this.sidebar === surface) this.sidebar = undefined;
+      this.disposeSurface(surface);
     });
   }
 
-  private async handle(message: FromWebview): Promise<void> {
+  private openConversationEditor(paneId: string, draft?: ConversationDraft): void {
+    const existing = this.editors.get(paneId);
+    if (existing) {
+      existing.reveal();
+      return;
+    }
+    const agent = this.controller.currentState()?.tabs.flatMap((tab) => tab.agents).find((agent) => agent.paneId === paneId);
+    if (!agent) throw new Error(t("This pane is closed."));
+    if (draft && !this.drafts.has(paneId)) this.drafts.set(paneId, draft);
+    const name = agent.label || agent.name || agent.kind || agent.title || t("Terminal");
+    const panel = vscode.window.createWebviewPanel('herdr.conversation', `Herdr · ${name}`, vscode.ViewColumn.Active);
+    this.editors.set(paneId, panel);
+    const surface = this.createSurface(panel.webview, () => panel.visible, paneId);
+    panel.onDidChangeViewState(() => this.updateVisibility(surface));
+    panel.onDidDispose(() => {
+      this.editors.delete(paneId);
+      this.disposeSurface(surface);
+    });
+  }
+
+  private createSurface(webview: vscode.Webview, visible: () => boolean, editorPaneId?: string): ConversationSurface {
+    const mirror = this.controller.createTerminalMirror((message) => this.postTo(surface, message));
+    const surface: ConversationSurface = { webview, visible, mirror, editorPaneId, paneId: null, ready: false, disposed: false };
+    this.surfaces.add(surface);
+    const dist = vscode.Uri.joinPath(this.context.extensionUri, 'dist');
+    webview.options = { enableScripts: true, localResourceRoots: [dist] };
+    webview.onDidReceiveMessage((message: FromWebview) => {
+      if (!surface.disposed) void this.handle(surface, message);
+    });
+    webview.html = this.html(webview, dist, editorPaneId);
+    return surface;
+  }
+
+  private disposeSurface(surface: ConversationSurface): void {
+    if (surface.disposed) return;
+    surface.disposed = true;
+    surface.stopTranscript?.();
+    surface.mirror.dispose();
+    this.surfaces.delete(surface);
+  }
+
+  private updateVisibility(surface: ConversationSurface): void {
+    if (surface.disposed) return;
+    this.observePane(surface);
+    if (surface.visible()) this.postTo(surface, { type: 'webviewVisible' });
+    else surface.mirror.session.release();
+  }
+
+  private observePane(surface: ConversationSurface): void {
+    const previous = surface.stopTranscript;
+    surface.stopTranscript = surface.visible() && surface.ready && surface.paneId
+      ? this.controller.observeTranscript(surface.paneId, (message) => this.postTo(surface, message))
+      : undefined;
+    previous?.();
+  }
+
+  private updateDraft(paneId: string, draft: ConversationDraft, source?: ConversationSurface): void {
+    this.drafts.set(paneId, draft);
+    for (const peer of this.surfaces) {
+      if (peer !== source && (!peer.editorPaneId || peer.editorPaneId === paneId)) {
+        this.postTo(peer, { type: 'conversationDraft', paneId, draft });
+      }
+    }
+  }
+
+  private clearSentDraft(paneId: string, submitted: ConversationDraft): void {
+    const draft = { ...(this.drafts.get(paneId) ?? submitted) };
+    if (draft.text === submitted.text) draft.text = '';
+    if (JSON.stringify(draft.attachments ?? []) === JSON.stringify(submitted.attachments ?? [])) draft.attachments = [];
+    if (draft.model === submitted.model) draft.modelDirty = false;
+    if (draft.effort === submitted.effort) draft.effortDirty = false;
+    this.updateDraft(paneId, draft);
+  }
+
+  private async handle(surface: ConversationSurface, message: FromWebview): Promise<void> {
+    const post = (message: ToWebview) => this.postTo(surface, message);
     const c = this.controller;
     try {
       switch (message.type) {
         case 'ready':
-          this.webviewReady = true;
-          if (this.settingsRequested) {
-            this.settingsRequested = false;
-            this.post({ type: 'navigate', view: 'settings' });
+          surface.ready = true;
+          surface.paneId = null;
+          this.observePane(surface);
+          surface.mirror.session.release();
+          for (const [paneId, draft] of this.drafts) {
+            if (!surface.editorPaneId || paneId === surface.editorPaneId) post({ type: 'conversationDraft', paneId, draft });
           }
+          if (this.collaborationState) post(this.collaborationState);
+          if (surface === this.sidebar && this.settingsRequested) {
+            this.settingsRequested = false;
+            post({ type: 'navigate', view: 'settings' });
+          }
+          const state = c.currentState();
+          if (state) post({ type: 'state', state });
           await c.refresh();
           break;
         case 'refresh':
           await c.refresh();
           break;
         case 'openPane':
-          c.setOpenPane(message.paneId);
+          surface.paneId = message.paneId;
+          this.observePane(surface);
+          break;
+        case 'openConversationEditor':
+          this.openConversationEditor(message.paneId, message.draft);
+          break;
+        case 'conversationDraft':
+          this.updateDraft(message.paneId, message.draft, surface);
           break;
         case 'openTask':
           await c.openTask(message.tabId);
           break;
         case 'saveTaskMemory':
-          await this.taskOperation(message, 'memory', async () => ({ memoryId: await c.saveTaskMemory(message) }));
+          await this.taskOperation(post, message, 'memory', async () => ({ memoryId: await c.saveTaskMemory(message) }));
           break;
         case 'deleteTaskMemory':
-          await this.taskOperation(message, 'memory', async () => { await c.deleteTaskMemory(message.tabId, message.memoryId); return { memoryId: message.memoryId }; });
+          await this.taskOperation(post, message, 'memory', async () => { await c.deleteTaskMemory(message.tabId, message.memoryId); return { memoryId: message.memoryId }; });
           break;
         case 'prepareHandoff':
-          await this.taskOperation(message, 'checkpoint', async () => ({ checkpoint: await c.prepareHandoff(message.tabId) }));
+          await this.taskOperation(post, message, 'checkpoint', async () => ({ checkpoint: await c.prepareHandoff(message.tabId) }));
           break;
         case 'requestHandoff':
-          await this.taskOperation(message, 'handoff', async () => { await c.requestHandoff(message.tabId, message.target); return {}; });
+          await this.taskOperation(post, message, 'handoff', async () => { await c.requestHandoff(message.tabId, message.target); return {}; });
           break;
         case 'delegateTask':
-          await this.taskOperation(message, 'delegate', async () => { await c.delegateTask(message.tabId, message.target, message.text); return {}; });
+          await this.taskOperation(post, message, 'delegate', async () => { await c.delegateTask(message.tabId, message.target, message.text); return {}; });
           break;
         case 'assignPlanner':
-          await this.taskOperation(message, 'planner', async () => { await c.assignPlanner(message.tabId, message.paneId); return {}; });
+          await this.taskOperation(post, message, 'planner', async () => { await c.assignPlanner(message.tabId, message.paneId); return {}; });
           break;
         case 'disableCollaboration':
-          await this.taskOperation(message, 'planner', async () => { await c.disableCollaboration(message.tabId); return {}; });
+          await this.taskOperation(post, message, 'planner', async () => { await c.disableCollaboration(message.tabId); return {}; });
           break;
         case 'copyCollaborationPrompt':
           await c.copyCollaborationPrompt(message.tabId);
           break;
         case 'answerTaskRequest':
-          await this.taskOperation(message, 'answer', async () => { await c.answerTaskRequest(message.tabId, message.requestId, message.text); return {}; });
-          break;
-        case 'focusTab':
-          await c.focusTab(message.tabId);
+          await this.taskOperation(post, message, 'answer', async () => { await c.answerTaskRequest(message.tabId, message.requestId, message.text); return {}; });
           break;
         case 'focusPaneInHerdr':
           await c.focusPane(message.paneId);
           break;
         case 'newTab':
-          await this.busy(t("Creating a new conversation…"), () => c.newTab());
+          await this.busy(post, t("Creating a new conversation…"), () => c.newTab(message.spaceId));
           break;
         case 'newAgent': {
-          if (message.saveAsDefault) await c.saveProjectDefault(message.presetId, message.model, message.effort);
-          const paneId = await this.busy(t("Starting agent…"), () =>
-            c.newAgent(message.presetId, message.tabId, message.model, message.effort),
+          if (message.saveAsDefault) await c.saveProjectDefault(message.presetId, message.model, message.effort, message.tabId, message.spaceId);
+          const paneId = await this.busy(post, t("Starting agent…"), () =>
+            c.newAgent(message.presetId, message.tabId, message.model, message.effort, message.spaceId),
           );
-          this.post({ type: 'state', state: c.currentState()! });
-          c.setOpenPane(paneId);
-          this.post({ type: 'openedPane', paneId });
+          post({ type: 'state', state: c.currentState()! });
+          post({ type: 'openedPane', paneId });
           break;
         }
         case 'send':
@@ -192,18 +294,9 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
             model: message.model,
             effort: message.effort,
             attachments: message.attachments,
-            mode: message.mode,
           });
-          break;
-        case 'updateQueued':
-          await c.updateQueued(message.paneId, message.id, message.text);
-          this.post({ type: 'queuedUpdated', paneId: message.paneId, id: message.id });
-          break;
-        case 'removeQueued':
-          c.removeQueued(message.paneId, message.id);
-          break;
-        case 'insertQueued':
-          await c.insertQueued(message.paneId, message.id);
+          if (message.draft) this.clearSentDraft(message.paneId, message.draft);
+          post({ type: 'sendResult', paneId: message.paneId, requestId: message.requestId });
           break;
         case 'chooseOption':
           await c.chooseOption(message.paneId, message.number);
@@ -221,14 +314,14 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
           await c.closePane(message.paneId);
           break;
         case 'complete':
-          this.post({
+          post({
             type: 'completions',
             requestId: message.requestId,
             items: await c.complete(message.paneId, message.trigger, message.query),
           });
           break;
         case 'pickFiles':
-          this.post({ type: 'attachments', paneId: message.paneId, paths: await c.pickFiles() });
+          post({ type: 'attachments', paneId: message.paneId, paths: await c.pickFiles(message.paneId) });
           break;
         case 'dropUris': {
           const paths = message.uris
@@ -240,34 +333,28 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
               }
             })
             .filter(Boolean);
-          this.post({ type: 'attachments', paneId: message.paneId, paths });
+          post({ type: 'attachments', paneId: message.paneId, paths });
           break;
         }
         case 'dropFiles':
-          this.post({ type: 'attachments', paneId: message.paneId, paths: await c.saveDroppedFiles(message.files) });
+          post({ type: 'attachments', paneId: message.paneId, paths: await c.saveDroppedFiles(message.files) });
           break;
         case 'refreshCommands': {
-          const count = await this.busy(t("Reading commands from the agent…"), () => c.refreshCommands(message.paneId));
+          const count = await this.busy(post, t("Reading commands from the agent…"), () => c.refreshCommands(message.paneId));
           void vscode.window.showInformationMessage(t("Updated {0} / commands.", count));
           break;
         }
         case 'keys':
           await c.sendKeys(message.paneId, message.keys);
           break;
-        case 'showScreen':
-          await c.showScreen(message.paneId, message.show);
-          break;
         case 'terminalSubscribe':
-          await c.subscribeTerminal(message.paneId, message.observe ?? true);
+          if (surface.visible()) await surface.mirror.session.subscribe(message.paneId);
           break;
         case 'terminalUnsubscribe':
-          c.unsubscribeTerminal(message.paneId);
+          surface.mirror.session.unsubscribe(message.paneId);
           break;
         case 'terminalAck':
-          c.terminalAck(message.paneId, message.seq);
-          break;
-        case 'terminalInput':
-          await c.terminalInput(message.paneId, message.data);
+          surface.mirror.session.ack(message.paneId, message.streamId, message.seq);
           break;
         case 'openNativeTerminal':
           await c.openNativeTerminal(message.paneId);
@@ -279,32 +366,33 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
           await c.switchWorktree(message.path);
           break;
         case 'createWorktree':
-          await this.busy(t("Creating worktree…"), () => c.createWorktree(message.branch));
+          await this.busy(post, t("Creating worktree…"), () => c.createWorktree(message.branch));
           break;
         case 'createWorkspace':
-          await this.busy(t("Creating workspace…"), () => c.createWorkspace());
+          await this.busy(post, t("Creating workspace…"), () => c.createWorkspace());
           break;
         case 'openSettings':
-          this.post({ type: 'navigate', view: 'settings' });
+          if (surface.editorPaneId) await this.openSettings();
+          else post({ type: 'navigate', view: 'settings' });
           break;
         case 'openVSCodeSettings':
           await vscode.commands.executeCommand('workbench.action.openSettings', '@ext:arvin.herdr-vscode');
           break;
         case 'loadSettings':
           try {
-            this.post({ type: 'settingsState', requestId: message.requestId, snapshot: await this.settings.load(message.scope) });
+            post({ type: 'settingsState', requestId: message.requestId, snapshot: await this.settings.load(message.scope) });
           } catch (error) {
-            this.post({ type: 'settingsState', requestId: message.requestId, error: describe(error) });
+            post({ type: 'settingsState', requestId: message.requestId, error: describe(error) });
           }
           break;
         case 'saveAgentSettings':
-          await this.settingsOperation(message.operationId, async () => ({ snapshot: await this.settings.save(message.scope, message.revision, message.presets) }));
+          await this.settingsOperation(post, message.operationId, async () => ({ snapshot: await this.settings.save(message.scope, message.revision, message.presets) }));
           break;
         case 'resetAgentSettings':
-          await this.settingsOperation(message.operationId, async () => ({ snapshot: await this.settings.reset(message.scope, message.revision) }));
+          await this.settingsOperation(post, message.operationId, async () => ({ snapshot: await this.settings.reset(message.scope, message.revision) }));
           break;
         case 'runIntegration':
-          await this.settingsOperation(message.operationId, () => this.settings.runIntegration(message.scope, message.target, message.action));
+          await this.settingsOperation(post, message.operationId, () => this.settings.runIntegration(message.scope, message.target, message.action));
           break;
         case 'openAgentDocs':
           await vscode.env.openExternal(vscode.Uri.parse(this.settings.docsUrl(message.catalogId)));
@@ -320,47 +408,48 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
           break;
       }
     } catch (error) {
-      if (message.type === 'updateQueued') {
-        this.post({ type: 'queuedUpdated', paneId: message.paneId, id: message.id, error: describe(error) });
+      if (message.type === 'send') {
+        post({ type: 'sendResult', paneId: message.paneId, requestId: message.requestId, error: describe(error) });
       } else {
         this.post({ type: 'error', text: describe(error) });
       }
     }
   }
 
-  private async settingsOperation(operationId: string, work: () => Promise<{ snapshot: SettingsSnapshot; output?: string }>): Promise<void> {
+  private async settingsOperation(post: (message: ToWebview) => void, operationId: string, work: () => Promise<{ snapshot: SettingsSnapshot; output?: string }>): Promise<void> {
     try {
-      this.post({ type: 'settingsOperation', operationId, ...await work() });
+      post({ type: 'settingsOperation', operationId, ...await work() });
       this.controller.scheduleRefresh(0);
     } catch (error) {
-      this.post({ type: 'settingsOperation', operationId, error: describe(error) });
+      post({ type: 'settingsOperation', operationId, error: describe(error) });
     }
   }
 
   /** Correlated replies keep an async result attached to its original problem and draft. */
   private async taskOperation(
+    post: (message: ToWebview) => void,
     message: { tabId: string; operationId: string },
     kind: Extract<ToWebview, { type: 'taskOperation' }>['kind'],
     work: () => Promise<{ memoryId?: MemoryId; checkpoint?: string }>,
   ): Promise<void> {
     try {
       const result = await work();
-      this.post({ type: 'taskOperation', tabId: message.tabId, operationId: message.operationId, kind, ...result });
+      post({ type: 'taskOperation', tabId: message.tabId, operationId: message.operationId, kind, ...result });
     } catch (error) {
-      this.post({ type: 'taskOperation', tabId: message.tabId, operationId: message.operationId, kind, error: describe(error) });
+      post({ type: 'taskOperation', tabId: message.tabId, operationId: message.operationId, kind, error: describe(error) });
     }
   }
 
-  private async busy<T>(text: string, work: () => Promise<T>): Promise<T> {
-    this.post({ type: 'busy', busy: true, text });
+  private async busy<T>(post: (message: ToWebview) => void, text: string, work: () => Promise<T>): Promise<T> {
+    post({ type: 'busy', busy: true, text });
     try {
       return await work();
     } finally {
-      this.post({ type: 'busy', busy: false });
+      post({ type: 'busy', busy: false });
     }
   }
 
-  private html(webview: vscode.Webview, dist: vscode.Uri): string {
+  private html(webview: vscode.Webview, dist: vscode.Uri, paneId?: string): string {
     const script = webview.asWebviewUri(vscode.Uri.joinPath(dist, 'webview.js'));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(dist, 'webview.css'));
     const nonce = Array.from({ length: 32 }, () => Math.floor(Math.random() * 36).toString(36)).join('');
@@ -372,7 +461,7 @@ class HerdrViewProvider implements vscode.WebviewViewProvider, vscode.Disposable
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <link rel="stylesheet" href="${style}">
 </head>
-<body>
+<body${paneId ? ` data-editor-pane="${encodeURIComponent(paneId)}"` : ''}>
 <div id="app"></div>
 <script nonce="${nonce}" src="${script}"></script>
 </body>

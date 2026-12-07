@@ -8,10 +8,10 @@ Herdr Core runs terminals. The Herdr desktop app arranges them in spaces, tabs, 
 
 ## Features
 
-- **Agent conversations:** read verified Claude Code and Codex transcripts when session hooks are configured, with terminal-output fallback for other agents or unavailable transcripts.
+- **Agent conversations:** view the agent’s live, read-only terminal mirror. Use the composer and confirmation options to interact with the agent.
+- **Space navigation:** browse tasks by Herdr space and operate agents from different projects in the same sidebar.
 - **Pane controls:** switch agents, inspect terminal output, focus a pane in Herdr, and rename or close tabs and panes.
 - **Message composition:** attach files, drop files, paste images, use `@` file completion, and browse `/` commands and local skills.
-- **Message queues:** queue messages while an agent is working, then edit, remove, or send them immediately.
 - **Agent settings:** customize launch presets, model IDs, effort values, and startup arguments at user or workspace scope.
 - **Agent session hooks:** optionally enable native transcripts and tracked collaboration for Claude Code and Codex.
 - **Local skills:** browse supported local skill directories and open the original `SKILL.md` files.
@@ -26,7 +26,7 @@ Herdr Core runs terminals. The Herdr desktop app arranges them in spaces, tabs, 
 | VS Code | Version 1.105 or later within the supported VS Code engine range. |
 | Herdr Core | Install `hc` on the machine running the VS Code extension host. Verified with `hc 0.1.22` on macOS. |
 | Herdr desktop app | Use `herdr-app 0.1.18` for spaces, tabs, and pane controls. Terminal access also works while the app is closed. |
-| Project | An open Git repository for the main worktree, workspace, and chat views. Settings can also open without a repository. |
+| Project | An open Git repository for worktree management and project settings. Existing Herdr spaces can open from any VS Code window. |
 | Agent CLIs | Install and authenticate the agents you want to use separately. |
 | Collaboration CLI | Node.js 20+ available in the agent's environment when using the extension's collaboration workflow. |
 | Claude-mem (optional) | Only needed when explicitly saving to an external worker. Local memory needs no additional service. |
@@ -42,8 +42,8 @@ Then:
 1. Install [Herdr Core](https://github.com/herdrdev/herdr-core). Open the [Herdr desktop app](https://github.com/herdrdev/herdr-app) if you want to arrange or focus desktop panes.
 2. Open your Git repository in VS Code.
 3. Open the **herdr** view in the secondary sidebar.
-4. Select a Git worktree. Terminals in a matching space appear under its tabs. Terminals without a space appear by their launch directory.
-5. Select an existing agent pane or add an agent. Complete the agent's own authentication and initial prompts in its terminal.
+4. Open **Herdr spaces**. Expand a space to view its tasks or create a task there. Terminals outside a space appear under their checkout.
+5. Open a task and select an existing agent pane or add one. Complete the agent's own authentication and initial prompts in its terminal.
 
 Set `herdr.coreExecutable` or `herdr.appExecutable` if VS Code cannot find `hc` or `herdr-app`. For a custom Core endpoint, use `herdr.coreSession` or `herdr.coreSocketPath`.
 
@@ -51,14 +51,14 @@ Set `herdr.coreExecutable` or `herdr.appExecutable` if VS Code cannot find `hc` 
 
 A desktop space contains tabs. A tab contains terminal panes. Core can also run terminals outside the desktop layout.
 
-Herdr Chat associates the selected Git worktree with a Herdr workspace. Its **Chat**, **Collaboration**, and **Memory** views share the currently selected tab; changing the active agent changes the conversation being viewed. The extension's task records group collaboration and memory references by tab.
+The Space list shows projects on the connected Herdr Core. Open a task from any space to use its **Chat**, **Collaboration**, and **Memory** views. The worktree menu still manages the Git project open in VS Code. The extension's task records group collaboration and memory references by tab.
 
 ### Chat controls
 
 | Action | Control |
 | --- | --- |
-| Send a message | Enter. While the agent is working, the message is queued. |
-| Send immediately | Ctrl+Enter on Windows/Linux, Cmd+Enter on macOS, or the immediate-send button. |
+| Open a conversation in the editor | Select **Open conversation in editor** in the agent toolbar. Selecting it again reveals the same editor tab. |
+| Send a message | Press Enter or select Send to submit directly to Herdr, including while the agent is working. Use Shift+Enter for a new line. |
 | Interrupt a working agent | Esc when the completion menu is closed, or the interrupt control. |
 | Find a project file | Type `@`. |
 | Find an agent command or local skill | Type `/`. Codex skill selections insert their native `$skill-name` invocation. |
@@ -155,7 +155,7 @@ Handoff is user-initiated. Automatic quota-triggered failover and conversion bet
 
 ### Saving memories
 
-Choose **Save as memory** on a user or assistant message. Select part of the message first to save an excerpt, then edit the title and content. Choose **Save locally** to keep it with the current task. This works without enabling task collaboration or installing Claude-mem.
+Open the action menu with the **/** button and choose **Bookmarks** to use the latest available user or assistant message. Edit the title and content to save an excerpt. Choose **Save locally** to keep it with the current task. This works without enabling task collaboration or installing Claude-mem.
 
 Local memory uses the existing task history file in VS Code's extension storage directory. It survives extension reloads and keeps its title, content, and original source. The Memory view labels these records **Local memory**. Archived tasks remain read-only.
 
@@ -220,7 +220,7 @@ npm run package
 
 Run the build before packaging; the package script does not build automatically. Use `npm run watch` for continuous builds and `node dist/herdr-collab.cjs --help` for the collaboration CLI reference.
 
-Automated checks cover configuration scopes, integration contracts, skill discovery, collaboration and handoff state, local transports, memory receipts, and webview behavior including drafts, queues, IME input, and scrolling. Tests use fixtures and mock services; they do not establish end-to-end compatibility with every Herdr, agent, or VS Code installation.
+Automated checks cover configuration scopes, integration contracts, skill discovery, collaboration and handoff state, local transports, memory receipts, and webview behavior including drafts, direct delivery, IME input, and terminal subscriptions. Tests use fixtures and mock services; they do not establish end-to-end compatibility with every Herdr, agent, or VS Code installation.
 
 Runtime translations live in [src/l10n.ts](src/l10n.ts) and [src/l10n/](src/l10n/). Static command and configuration text uses [package.nls.json](package.nls.json) and [package.nls.zh-tw.json](package.nls.zh-tw.json). Add translations and matching tests when introducing interface text.
 

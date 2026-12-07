@@ -79,6 +79,17 @@ input { padding: 3px 6px; flex: 1; min-width: 0; }
 .repo { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .repo strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .repo .worktree { margin-left: auto; min-width: 0; flex: 0 1 auto; }
+.repo .space-home { flex: none; text-align: left; }
+.space-group { border-bottom: 1px solid var(--border); }
+.space-group > summary { cursor: pointer; padding: 8px 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.space-group > summary:hover { background: var(--vscode-list-hoverBackground); }
+.space-group > summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.space-name { font-weight: 600; }
+.space-path { margin-inline-start: 8px; color: var(--vscode-descriptionForeground); font-size: 0.9em; }
+.list.space-tasks { padding-inline-start: 12px; }
+.space-actions { display: flex; padding: 6px 10px 8px 16px; }
+.space-empty { margin: 4px 16px; }
+
 .inline-form { display: flex; gap: 4px; }
 
 .toolbar {
@@ -212,90 +223,6 @@ input { padding: 3px 6px; flex: 1; min-width: 0; }
 }
 .row-wrap:hover .row-actions, .row-wrap:focus-within .row-actions { opacity: 1; }
 
-/* ---------- 對話（Copilot 樣式） ---------- */
-.messages-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
-.messages {
-  flex: 1;
-  overflow-y: auto;
-  padding: 4px 0 12px;
-}
-.turn { padding: 10px 14px; }
-.turn + .turn { border-top: 1px solid var(--vscode-chat-requestBorder, var(--border)); }
-.turn.user { background: var(--vscode-chat-requestBackground, transparent); }
-.turn.pending { opacity: 0.6; }
-.who { display: flex; align-items: center; gap: 6px; font-weight: 600; margin-bottom: 6px; }
-.avatar {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  flex: none;
-}
-.avatar.me { background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
-.avatar.bot { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
-.avatar .icon { width: 12px; height: 12px; }
-.content { line-height: 1.55; overflow-wrap: anywhere; }
-.user-text { white-space: pre-wrap; }
-.markdown p { margin: 0 0 0.6em; }
-.markdown > :last-child { margin-bottom: 0; }
-.markdown ul, .markdown ol { margin: 0 0 0.6em; padding-left: 1.4em; }
-.markdown h3, .markdown h4, .markdown h5, .markdown h6 { margin: 0 0 0.3em; margin-top: 0.8em; font-size: 1em; }
-.markdown blockquote { margin: 0 0 0.6em; padding-left: 8px; border-left: 2px solid var(--border); color: var(--vscode-descriptionForeground); }
-.markdown .table-wrap { margin: 0 0 0.6em; max-width: 100%; overflow-x: auto; }
-.markdown table { width: 100%; border-collapse: collapse; font-size: 0.92em; line-height: 1.45; }
-.markdown th, .markdown td {
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  text-align: left;
-  vertical-align: top;
-}
-.markdown th {
-  font-weight: 600;
-  background: var(--vscode-editorWidget-background, rgba(128, 128, 128, 0.1));
-}
-.markdown tr:nth-child(even) td {
-  background: rgba(128, 128, 128, 0.04);
-}
-.markdown + .markdown, .tool + .markdown { margin-top: 0.6em; }
-.tool {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.9em;
-  color: var(--vscode-descriptionForeground);
-  padding: 2px 0;
-  min-width: 0;
-}
-.tool .icon { width: 12px; height: 12px; color: var(--vscode-charts-green, #89d185); }
-.tool-name { flex: none; }
-.tool-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--vscode-editor-font-family); }
-.markdown + .tool { margin-top: 0.5em; }
-.thinking { padding: 8px 20px; color: var(--vscode-descriptionForeground); }
-.notice { padding: 6px 20px; }
-
-.scroll-bottom {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: 10px;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  padding: 0;
-  display: none;
-  align-items: center;
-  justify-content: center;
-  background: var(--vscode-editorWidget-background);
-  color: var(--vscode-foreground);
-  border: 1px solid var(--vscode-widget-border, var(--border));
-  box-shadow: 0 2px 6px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3));
-}
-.scroll-bottom.visible { display: inline-flex; }
-.scroll-bottom:hover:not(:disabled) { background: var(--vscode-toolbar-hoverBackground); }
-
 /* ---------- 輸入區 ---------- */
 .composer { position: relative; padding: 8px 18px 12px; display: flex; flex-direction: column; gap: 6px; }
 .chat-input {
@@ -319,7 +246,7 @@ input { padding: 3px 6px; flex: 1; min-width: 0; }
 }
 .chat-input textarea:focus-visible { outline: none; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 12px 0; }
-.dialog-slot:empty, .queue-slot:empty, .chips[hidden] { display: none; }
+.dialog-slot:empty, .composer-error:empty, .chips[hidden] { display: none; }
 .chip {
   display: inline-flex;
   align-items: center;
@@ -645,29 +572,6 @@ input { padding: 3px 6px; flex: 1; min-width: 0; }
   border-top: 1px solid var(--border);
 }
 
-/* 佇列 */
-.queue { border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; display: flex; flex-direction: column; gap: 2px; }
-.queue-title { font-size: 0.85em; color: var(--vscode-descriptionForeground); }
-.queue-item { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.queue-index {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  font-size: 10px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--vscode-badge-background);
-  color: var(--vscode-badge-foreground);
-}
-.queue-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer-mode { padding: 6px 12px 0; }
-.queue-edit-heading { display: flex; align-items: center; gap: 6px; }
-.queue-edit-heading label { flex: 1; font-size: 0.9em; color: var(--vscode-descriptionForeground); }
-.queue-edit-help { color: var(--vscode-descriptionForeground); font-size: 0.9em; }
-.queue-edit-error { color: var(--vscode-errorForeground); }
-
 /* 確認畫面 */
 .dialog-card {
   border: 1px solid var(--border);
@@ -681,7 +585,6 @@ input { padding: 3px 6px; flex: 1; min-width: 0; }
 }
 .dialog-card.blocked { border-color: var(--vscode-charts-yellow, #cca700); }
 .dialog-title { font-weight: 600; }
-.dialog-card summary { cursor: pointer; color: var(--vscode-descriptionForeground); font-size: 0.9em; }
 .dialog-options { display: flex; flex-direction: column; gap: 4px; }
 .option {
   text-align: left;
@@ -701,7 +604,6 @@ input { padding: 3px 6px; flex: 1; min-width: 0; }
 .icon-file { --icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M4 1.5h5l3.5 3.5v9.5h-8.5zM9 1.5V5h3.5' fill='none' stroke='black' stroke-width='1.2'/></svg>"); }
 .icon-command { --icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M10.5 2 5.5 14' fill='none' stroke='black' stroke-width='1.5'/></svg>"); }
 .icon-bolt { --icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M9 1 3 9h4l-1 6 6-8H8z' fill='black'/></svg>"); }
-.icon-queue { --icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h9M2 8h9M2 12h6M12 10v5M9.5 12.5h5' fill='none' stroke='black' stroke-width='1.4'/></svg>"); }
 .icon-close { --icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M4 4l8 8M12 4l-8 8' fill='none' stroke='black' stroke-width='1.4'/></svg>"); }
 .icon-edit { --icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M11 2.5l2.5 2.5L6 12.5 3 13l.5-3z' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round'/></svg>"); }
 .icon-trash { --icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v5M9.5 6.5v5' fill='none' stroke='black' stroke-width='1.2'/></svg>"); }
@@ -711,8 +613,7 @@ input { padding: 3px 6px; flex: 1; min-width: 0; }
 
 /* 寬度限制：避免程式碼或長路徑把側邊欄撐寬。 */
 #app { overflow: hidden; }
-main, .messages-wrap, .messages, .composer, .chat-input, .turn, .content, .markdown { min-width: 0; }
-.messages { overflow-x: hidden; }
+main, .composer, .chat-input { min-width: 0; }
 .markdown pre { max-width: 100%; }
 .repo .worktree { max-width: 65%; }
 
@@ -734,6 +635,56 @@ pre {
 .path { color: var(--vscode-textLink-foreground); }
 a { color: var(--vscode-textLink-foreground); }
 .notice { font-size: 0.9em; color: var(--vscode-descriptionForeground); text-align: center; }
+
+/* ---------- 對話泡泡 ---------- */
+.messages { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0 12px; }
+.turn { padding: 6px 20px; }
+.turn + .turn { border-top: none; }
+.content { line-height: 1.55; overflow-wrap: anywhere; }
+.thinking { padding: 8px 20px; color: var(--vscode-descriptionForeground); }
+
+/* 使用者訊息：靠右的對話泡泡，捲動時固定在上方 */
+.turn.user { background: none; display: flex; justify-content: flex-end; padding-top: 10px; }
+.turn.user .bubble {
+  max-width: 85%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  padding: 8px 14px;
+  border-radius: 12px 12px 4px 12px;
+  background: var(--vscode-chat-requestBubbleBackground, var(--vscode-input-background));
+  border: 1px solid var(--vscode-chat-requestBorder, var(--vscode-input-border, var(--border)));
+}
+.bubble-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.exchange > .turn.user {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+}
+
+/* markdown 排版 */
+.markdown p { margin: 0 0 0.6em; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown ul, .markdown ol { margin: 0 0 0.6em; padding-left: 1.4em; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 { margin: 0.8em 0 0.3em; font-size: 1.05em; line-height: 1.3; }
+.markdown blockquote { margin: 0 0 0.6em; padding-left: 8px; border-left: 2px solid var(--border); color: var(--vscode-descriptionForeground); }
+.markdown .table-wrap { margin: 0 0 0.6em; max-width: 100%; overflow-x: auto; }
+.markdown table { width: 100%; border-collapse: collapse; font-size: 0.92em; line-height: 1.45; }
+.markdown th, .markdown td { padding: 5px 8px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+.markdown th { font-weight: 600; background: var(--vscode-editorWidget-background, rgba(128, 128, 128, 0.1)); }
+.markdown tr:nth-child(even) td { background: rgba(128, 128, 128, 0.04); }
+
+/* ---------- 執行過程摺疊（工作時展開灰色、完成後摺疊只留結果） ---------- */
+.tool-group { margin: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--vscode-editorWidget-background, rgba(128, 128, 128, 0.06)); }
+.tool-group summary { cursor: pointer; padding: 6px 10px; list-style: none; user-select: none; color: var(--vscode-descriptionForeground); font-size: 0.9em; }
+.tool-group summary::-webkit-details-marker { display: none; }
+.tool-group summary .tool-count::before { content: '▸ '; }
+.tool-group[open] summary .tool-count::before { content: '▾ '; }
+.tool-group-body { color: var(--vscode-descriptionForeground); }
+.tool-group-body .turn { padding: 4px 12px; border-top: 1px solid var(--border); }
+.tool-group-body .markdown, .tool-group-body .terminal, .tool-group-body .tool-body { opacity: 0.82; }
+.tool-name { font-weight: 600; color: var(--vscode-charts-green, #89d185); font-size: 0.9em; margin: 6px 0 2px; }
 
 /* ---------- 模型與 effort 標籤 ---------- */
 .chip-picker-wrap { position: relative; display: inline-flex; min-width: 0; flex: 0 0 auto; }
@@ -806,40 +757,12 @@ a { color: var(--vscode-textLink-foreground); }
 /* 窄畫面：保留模型與 effort 標籤，先隱藏可以直接輸入的 @、/ 按鈕與用量文字。 */
 .chat-input { container-type: inline-size; }
 @container (max-width: 340px) {
-  .tool-button.trigger { display: none; }
+  .tool-button.trigger:not([aria-expanded]) { display: none; }
   .usage-text { display: none; }
 }
 @container (max-width: 250px) {
   .chip-picker { max-width: 80px; }
 }
-
-/* 使用者訊息：靠右的對話泡泡；agent 回覆維持一般排版，不顯示名稱。 */
-.turn { padding: 6px 20px; }
-.turn + .turn { border-top: none; }
-.turn.user { background: none; display: flex; justify-content: flex-end; padding-top: 10px; }
-.turn.user .bubble {
-  max-width: 85%;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  line-height: 1.5;
-  padding: 8px 14px;
-  border-radius: 12px 12px 4px 12px;
-  background: var(--vscode-chat-requestBubbleBackground, var(--vscode-input-background));
-  border: 1px solid var(--vscode-chat-requestBorder, var(--vscode-input-border, var(--border)));
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.bubble-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.bubble-chips .chip {
-  padding: 2px 6px;
-}
-.turn.user.pending .bubble { opacity: 0.6; }
-.turn.assistant { padding-bottom: 10px; }
 
 .dialog-title { display: flex; align-items: center; gap: 8px; }
 .dialog-tag {
@@ -937,9 +860,6 @@ button.task-page-item[aria-checked="true"]::before { content: '✓'; }
 .task-waiting, .task-confirmed { margin: 0; line-height: 1.5; }
 .task-confirmed { color: var(--vscode-charts-green, var(--vscode-foreground)); }
 .task-readonly-notice { color: var(--vscode-descriptionForeground); line-height: 1.5; padding: 5px 3px; }
-.message-actions { display: flex; gap: 4px; margin-top: 3px; }
-.message-actions .link { font-size: 0.85em; }
-.turn.user { flex-direction: column; align-items: flex-end; }
 .task-collaboration-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .task-dispatch { padding: 10px 12px 0; }
 .task-dispatch-form { margin-top: 10px; }
@@ -1147,95 +1067,6 @@ button.settings-agent-choice:hover:not(:disabled) { background: var(--vscode-lis
   .settings-diagnostics { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .settings-diagnostics dd { margin-bottom: 8px; }
 }
-/* 工具呼叫摺疊區塊（Codex 雙層執行紀錄樣式） */
-.tool-group { margin: 2px 0; }
-.turn-log { margin: 2px 0 8px; }
-.markdown + .tool-group, .tool-group + .markdown { margin-top: 0.5em; }
-.tool-group > summary {
-  cursor: pointer;
-  list-style: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  font-size: 0.9em;
-  color: var(--vscode-descriptionForeground);
-  padding: 2px 6px 2px 0;
-  border-radius: 4px;
-  user-select: none;
-}
-.tool-group > summary::-webkit-details-marker { display: none; }
-.tool-group > summary::after {
-  content: '›';
-  display: inline-block;
-  flex: none;
-  width: 10px;
-  text-align: center;
-  transition: transform 0.15s;
-}
-.tool-group[open] > summary::after { transform: rotate(90deg); }
-.tool-group > summary:hover { color: var(--vscode-foreground); }
-.tool-group > summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
-.tool-count {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.tool-count .icon {
-  width: 13px;
-  height: 13px;
-  opacity: 0.85;
-}
-.tool-count .spinner { width: 10px; height: 10px; margin-right: 2px; }
-.turn-log-body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 4px 0 4px 2px;
-}
-.turn-log-body > .markdown {
-  font-size: 0.94em;
-  color: var(--vscode-foreground);
-  opacity: 0.92;
-}
-.tool-command-group { margin: 1px 0; }
-.tool-list {
-  padding: 2px 0 2px 14px;
-  border-left: 1px solid var(--border);
-  margin: 2px 0 2px 6px;
-}
-.tool .icon {
-  width: 13px;
-  height: 13px;
-  color: var(--vscode-descriptionForeground);
-}
-
-/* ---------- 捲動時固定問題（仿 Claude Code 擴充功能） ---------- */
-.exchange > .turn.user {
-  position: sticky;
-  top: 0;
-  z-index: 3;
-  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
-  container-type: scroll-state;
-}
-.exchange > .turn.user .bubble { transition: max-height 0.15s; }
-/* 固定在上方時只顯示兩行，點一下捲回問題開頭。 */
-@container scroll-state(stuck: top) {
-  .bubble {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    cursor: pointer;
-    box-shadow: 0 4px 8px -4px rgba(0, 0, 0, 0.45);
-  }
-  .message-actions { display: none; }
-}
-
 /* ---------- 輸入框（仿 Claude Code 擴充功能） ---------- */
 .composer { padding: 8px 18px 12px; }
 .chat-input {
@@ -1271,41 +1102,37 @@ button.settings-agent-choice:hover:not(:disabled) { background: var(--vscode-lis
 }
 .send-button:disabled { opacity: 0.45; }
 /* 捲動區上方不留內距，避免固定的問題上方露出底下的文字。 */
-.messages { padding-top: 0; }
-.messages > :first-child { margin-top: 4px; }
 
 /* 輸入框有還沒送出的訊息 */
 .draft-mark { display: inline-flex; vertical-align: -2px; margin-left: 6px; color: var(--vscode-charts-yellow, var(--vscode-descriptionForeground)); }
 .draft-mark .icon { width: 13px; height: 13px; }
 
-/* ---------- xterm 終端機抽屜 ---------- */
-.terminal-drawer {
-  border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.35));
-  display: flex;
+/* ---------- 終端機唯讀鏡像 ---------- */
+.terminal-mirror {
+  display: none;
   flex-direction: column;
-  min-height: 120px;
-  height: 40vh;
-  max-height: 60vh;
-  resize: vertical;
-  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+  border-bottom: 1px solid var(--border);
 }
-.terminal-drawer[hidden] { display: none; }
-.terminal-drawer-header {
+.terminal-mirror.open {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  flex: none;
+  flex: 0 0 auto;
+  max-height: 50vh;
 }
-.terminal-drawer-label { flex: 1; font-size: 11px; color: var(--vscode-descriptionForeground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-drawer-host {
+
+.terminal-mirror-status { padding: 4px 8px; color: var(--vscode-descriptionForeground); }
+.terminal-mirror-status:empty { display: none; }
+
+.terminal-mirror-viewport {
   flex: 1;
   min-height: 0;
-  padding: 0 4px 4px;
   overflow: auto;
+  scrollbar-width: thin;
 }
-.terminal-drawer-host .xterm { height: 100%; }
-.terminal-drawer-host .xterm .xterm-viewport { scrollbar-width: thin; }
+.terminal-mirror-viewport:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.composer-error { color: var(--vscode-errorForeground); overflow-wrap: anywhere; }
+.terminal-mirror-viewport .xterm { width: max-content; min-width: 100%; }
 
 /* ---------- 程式碼高亮（theme-aware，套用 VS Code 終端 ANSI 色票） ---------- */
 .hljs { color: var(--vscode-editor-foreground, var(--vscode-foreground)); background: transparent; }

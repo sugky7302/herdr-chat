@@ -8,10 +8,10 @@ Herdr Core 執行終端機。Herdr 桌面視窗用 space、tab 與 pane 排列�
 
 ## 功能
 
-- **Agent 對話：**設定 session hook 後，可讀取已核對的 Claude Code 與 Codex 原生對話。其餘情況顯示終端機輸出。
+- **Agent 對話：**主畫面顯示終端機的即時唯讀鏡像。使用輸入框與確認選項操作 agent。
+- **Space 導覽：**依 Herdr Space 瀏覽問題，並在同一個側邊欄操作不同專案的 agent。
 - **Pane 操作：**切換 agent、檢視終端機輸出、在 Herdr 聚焦 pane，以及重新命名或關閉 tab 與 pane。
 - **訊息輸入：**附加檔案、拖放檔案、貼上圖片，使用 `@` 檔案補全，以及瀏覽 `/` 指令與本機技能。
-- **訊息佇列：**在 agent 工作時排入訊息，並可編輯、移除或立即送出。
 - **Agent 設定：**在使用者或工作區範圍自訂啟動選項、模型 ID、effort 與啟動參數。
 - **Agent session hooks：**選配的 Claude Code 與 Codex 原生對話及任務協作整合。
 - **本機技能：**瀏覽支援的本機技能目錄，並開啟原始 `SKILL.md` 檔案。
@@ -26,7 +26,7 @@ Herdr Core 執行終端機。Herdr 桌面視窗用 space、tab 與 pane 排列�
 | VS Code | 1.105 或更新版本，且位於擴充功能支援的 VS Code 引擎版本範圍內。 |
 | Herdr Core | 在 VS Code extension host 所在的機器安裝 `hc`。已在 macOS 驗證 `hc 0.1.22`。 |
 | Herdr 桌面視窗 | 使用 `herdr-app 0.1.18` 管理 space、tab 與 pane。視窗關閉時仍可使用核心終端機。 |
-| 專案 | 主要的 worktree、工作區與對話畫面需要開啟 Git 儲存庫；沒有儲存庫時仍可開啟設定。 |
+| 專案 | 管理 worktree 或修改專案設定時，請開啟 Git 儲存庫。你可以從任何 VS Code 視窗開啟現有的 Herdr Space。 |
 | Agent CLI | 請另外安裝要使用的 agent，並完成它們的登入或認證。 |
 | 協作 CLI | 使用擴充功能的協作流程時，agent 所在環境需要能執行 Node.js 20+。 |
 | Claude-mem（選配） | 只有明確選擇外部保存時，才需要既有且可連線的 worker。本機記憶不需要額外服務。 |
@@ -42,8 +42,8 @@ Herdr Core 執行終端機。Herdr 桌面視窗用 space、tab 與 pane 排列�
 1. 安裝 [Herdr Core](https://github.com/herdrdev/herdr-core)。如果要排列或聚焦桌面 pane，請開啟 [Herdr 桌面視窗](https://github.com/herdrdev/herdr-app)。
 2. 在 VS Code 開啟 Git 儲存庫。
 3. 在次要側邊欄開啟 **herdr** 檢視。
-4. 選取 Git worktree。符合的 space 會顯示其 tab。未加入 space 的終端機會依啟動目錄顯示。
-5. 選取現有的 agent pane，或新增 agent。在 agent 的終端機完成認證與初次啟動提示。
+4. 開啟 **Herdr Space 清單**。展開 Space 以查看問題，或在該 Space 建立問題。未加入 Space 的終端機依 checkout 顯示。
+5. 開啟問題。選取現有的 agent pane，或新增 agent。在 agent 的終端機完成認證與初次啟動提示。
 
 如果 VS Code 無法找到 `hc` 或 `herdr-app`，請設定 `herdr.coreExecutable` 或 `herdr.appExecutable`。使用自訂核心連線時，請設定 `herdr.coreSession` 或 `herdr.coreSocketPath`。
 
@@ -51,14 +51,14 @@ Herdr Core 執行終端機。Herdr 桌面視窗用 space、tab 與 pane 排列�
 
 桌面 space 包含 tab。Tab 包含終端機 pane。核心也可以在桌面配置以外執行終端機。
 
-Herdr Chat 將選取的 Git worktree 對應到 Herdr 工作區。**對話**、**協作**與**記憶**頁共用目前選取的 tab；切換目前的 agent，會切換正在檢視的對話。擴充功能的任務紀錄依 tab 整理協作資料與記憶引用。
+Space 清單顯示目前連線的 Herdr Core 上的專案。開啟任一 Space 的問題，即可使用該問題的**對話**、**協作**與**記憶**頁。Worktree 選單用於管理目前在 VS Code 開啟的 Git 專案。擴充功能的任務紀錄依 tab 整理協作資料與記憶引用。
 
 ### 對話操作
 
 | 動作 | 操作方式 |
 | --- | --- |
-| 送出訊息 | Enter。Agent 工作中時，訊息會排入佇列。 |
-| 立即送出 | Windows／Linux 使用 Ctrl+Enter，macOS 使用 Cmd+Enter，或按立即送出按鈕。 |
+| 在主編輯區開啟對話 | 選擇 agent 工具列上的**在編輯器開啟對話**。再次點選會切回同一個編輯器分頁。 |
+| 送出訊息 | 按 Enter 或選擇「送出」，即可直接送至 Herdr。Agent 工作中也能送出。按 Shift+Enter 換行。 |
 | 中斷工作中的 agent | 補全選單關閉時按 Esc，或使用中斷操作。 |
 | 尋找專案檔案 | 輸入 `@`。 |
 | 尋找 agent 指令或本機技能 | 輸入 `/`。選取 Codex 技能時，會插入原生的 `$skill-name` 呼叫方式。 |
@@ -155,7 +155,7 @@ Herdr Chat 以 `HC_TERMINAL_ID` 與已核對的 agent session 識別呼叫者。
 
 ### 儲存記憶
 
-在使用者或助理訊息上選擇**保存成記憶**。若只要保存片段，請先選取文字。編輯標題與內容後，選擇**保存至本機**。此功能不需要啟用任務協作，也不需要安裝 Claude-mem。
+使用 **/** 按鈕開啟動作選單。選擇**書籤（保存記憶）**，帶入最新一則可用的使用者或助理訊息。若要保存片段，請在編輯器中調整內容。編輯標題與內容後，選擇**保存至本機**。此功能不需要啟用任務協作，也不需要安裝 Claude-mem。
 
 本機記憶沿用 VS Code 擴充功能資料目錄中的任務檔。重新載入擴充功能後，標題、內容與來源仍會保留。記憶頁將這些紀錄標示為**本機記憶**。封存任務保留唯讀紀錄。
 
@@ -222,7 +222,7 @@ npm run package
 
 打包前請先建置；package 指令不會自動建置。使用 `npm run watch` 持續建置，或執行 `node dist/herdr-collab.cjs --help` 查看協作 CLI 參考。
 
-自動化檢查涵蓋設定範圍、整合 API 契約、技能探索、協作與交接狀態、本機 transport、記憶保存回應，以及 webview 的草稿、佇列、輸入法與捲動行為。測試使用 fixture 與模擬服務，並不代表已完成每種 Herdr、agent 或 VS Code 安裝環境的端到端相容性驗證。
+自動化檢查涵蓋設定範圍、整合 API 契約、技能探索、協作與交接狀態、本機 transport、記憶保存回應，以及 webview 的草稿、直接送出、輸入法與終端機訂閱行為。測試使用 fixture 與模擬服務，並不代表已完成每種 Herdr、agent 或 VS Code 安裝環境的端到端相容性驗證。
 
 執行階段翻譯位於 [src/l10n.ts](src/l10n.ts) 與 [src/l10n/](src/l10n/)。靜態命令與設定文字使用 [package.nls.json](package.nls.json) 及 [package.nls.zh-tw.json](package.nls.zh-tw.json)。新增介面文字時，請一併補上翻譯與對應測試。
 

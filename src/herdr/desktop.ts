@@ -86,8 +86,8 @@ export function readDesktopDocument(value: unknown): DesktopSpace[] | null {
     return Array.isArray(node.children) ? node.children.flatMap(walk) : [];
   };
   return document.spaces.flatMap((raw) => {
-    const space = raw as { id?: string; name?: string; folder?: string; tabs?: Array<{ id?: string; name?: string; root?: LayoutNode }> } | null;
-    if (typeof space?.id !== 'string' || typeof space.folder !== 'string' || !Array.isArray(space.tabs)) return [];
+    const space = raw as { id?: string; name?: string; folder?: string; machine?: string | null; tabs?: Array<{ id?: string; name?: string; root?: LayoutNode }> } | null;
+    if (typeof space?.id !== 'string' || space.machine || typeof space.folder !== 'string' || !Array.isArray(space.tabs)) return [];
     return [{
       id: space.id, folder: space.folder, name: space.name || '',
       tabs: space.tabs.flatMap((tab) => typeof tab?.id === 'string'

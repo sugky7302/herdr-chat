@@ -5,7 +5,12 @@ import { build } from 'esbuild';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const bundle = await build({
-  absWorkingDir: root, entryPoints: ['src/controller.ts'], bundle: true, write: false,
+  absWorkingDir: root,
+  stdin: {
+    contents: 'export { Controller } from "./src/controller.ts"; export { TerminalMirrorSession } from "./src/terminalMirrorSession.ts";',
+    resolveDir: root, loader: 'ts',
+  },
+  bundle: true, write: false,
   platform: 'node', format: 'esm', logLevel: 'silent',
   plugins: [{
     name: 'gating-host',
@@ -15,7 +20,7 @@ const bundle = await build({
     },
   }],
 });
-const { Controller } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+const { Controller, TerminalMirrorSession } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
 
 const PANE = 'core:c1:terminal:t1';
 
@@ -27,41 +32,16 @@ function pane(instanceId = 'i1') {
   };
 }
 
-function identityFor(instanceId = 'i1') {
-  return {
-    paneId: PANE, tabId: 't1', harness: 'claude', terminalId: 't1',
-    coreId: 'c1', instanceId, session: { kind: 'id', value: 's1', source: 'x' },
-  };
-}
-
 interface MakeOptions {
   delivering?: boolean;
   readOnly?: string;
-  identity?: object;
   nativeActive?: boolean;
-  mode?: 'readonly' | 'interactive';
-  openPane?: string | null;
 }
 
 function makeController(opts: MakeOptions = {}) {
   const controller = Object.create(Controller.prototype) as any;
   controller.snapshot = { panes: [pane()], agents: [pane()] };
-  controller.openPaneId = opts.openPane === undefined ? PANE : opts.openPane;
-  controller.delivering = new Map<string, number>();
-  if (opts.delivering) controller.delivering.set(PANE, 1);
-  const wrote: string[] = [];
-  const credited: number[] = [];
-  let closed = false;
-  controller.terminalStream = {
-    paneId: PANE,
-    stream: { write: (data: string) => wrote.push(data), close() { closed = true; }, credit: (n: number) => credited.push(n) },
-    seq: 0,
-    pendingBytes: new Map(),
-    identity: opts.identity ?? identityFor(),
-    generation: 1,
-    mode: opts.mode ?? 'interactive',
-    ackedSeq: 0,
-  };
+  controller.delivering = new Set(opts.delivering ? [PANE] : []);
   let nativeOpened = '';
   controller.nativeTerminals = {
     hasActive: () => opts.nativeActive ?? false,
@@ -70,68 +50,17 @@ function makeController(opts: MakeOptions = {}) {
   };
   controller.plannerReadOnly = () => opts.readOnly;
   controller.assertPlannerWritable = () => { if (opts.readOnly) throw new Error(opts.readOnly); };
-  controller.terminalSubscribed = PANE;
-  controller.queues = new Map();
-  controller.nextQueueId = 1;
-  controller.pushTranscript = async () => {};
-  controller.refreshQueueCheckpoint = () => {};
-  return { controller, wrote, credited, getClosed: () => closed, getNativeOpened: () => nativeOpened };
+  return { controller, getNativeOpened: () => nativeOpened };
 }
-
-// ---- terminalInput 閘 ----
-
-test('terminalInput 在無互斥時透傳給 attach 串流', async () => {
-  const { controller, wrote } = makeController();
-  await controller.terminalInput(PANE, 'hi');
-  assert.deepEqual(wrote, ['hi']);
-});
-
-test('terminalInput 在投遞中暫停（避免雙 client）', async () => {
-  const { controller, wrote } = makeController({ delivering: true });
-  await controller.terminalInput(PANE, 'hi');
-  assert.deepEqual(wrote, []);
-});
-
-test('terminalInput 在協作唯讀時拒收', async () => {
-  const { controller, wrote } = makeController({ readOnly: 'planner read-only' });
-  await controller.terminalInput(PANE, 'hi');
-  assert.deepEqual(wrote, []);
-});
-
-test('terminalInput 在唯讀串流（observe）拒收', async () => {
-  const { controller, wrote } = makeController({ mode: 'readonly' });
-  await controller.terminalInput(PANE, 'hi');
-  assert.deepEqual(wrote, []);
-});
-
-test('terminalInput 在目前 pane 非輸入 pane 時拒收', async () => {
-  const { controller, wrote } = makeController({ openPane: 'core:c1:terminal:t2' });
-  await controller.terminalInput(PANE, 'hi');
-  assert.deepEqual(wrote, []);
-});
-
-test('terminalInput 在附接後 session 身分已變時拒收', async () => {
-  const { controller, wrote } = makeController({ identity: identityFor('i-old') });
-  await controller.terminalInput(PANE, 'hi');
-  assert.deepEqual(wrote, []);
-});
-
-test('terminalInput 在原生終端機占用時暫停', async () => {
-  const { controller, wrote } = makeController({ nativeActive: true });
-  await controller.terminalInput(PANE, 'hi');
-  assert.deepEqual(wrote, []);
-});
-
-// ---- F1 反向互斥 ----
 
 test('native 佔用時 send 拒絕（反向互斥）', async () => {
   const { controller } = makeController({ nativeActive: true });
   await assert.rejects(() => controller.send(PANE, 'hi'), /VS Code terminal/);
 });
 
-test('native 佔用時 insertQueued 拒絕', async () => {
+test('native 佔用時選項框的終端機按鍵遭拒絕', async () => {
   const { controller } = makeController({ nativeActive: true });
-  await assert.rejects(() => controller.insertQueued(PANE, 1), /VS Code terminal/);
+  await assert.rejects(() => controller.sendKeys(PANE, ['enter']), /VS Code terminal/);
 });
 
 test('native 佔用時 chooseOption 拒絕', async () => {
@@ -144,79 +73,113 @@ test('native 佔用時 interrupt 拒絕', async () => {
   await assert.rejects(() => controller.interrupt(PANE), /VS Code terminal/);
 });
 
-// ---- F4 連續 credit 清除 ----
-
-test('terminalAck 只累計清除連續 seq（跳號不清）', async () => {
-  const { controller, credited } = makeController();
-  controller.terminalStream.pendingBytes = new Map([[1, 0], [2, 100], [3, 50]]);
-  controller.terminalStream.ackedSeq = 0;
-  controller.terminalAck(PANE, 2);
-  assert.deepEqual(credited, [100]);
-  assert.equal(controller.terminalStream.ackedSeq, 2);
-  assert.deepEqual([...controller.terminalStream.pendingBytes.entries()], [[3, 50]]);
-  controller.terminalAck(PANE, 3);
-  assert.deepEqual(credited, [100, 50]);
-});
-
-test('terminalAck 遇到跳號不累計後續 seq', async () => {
-  const { controller, credited } = makeController();
-  controller.terminalStream.pendingBytes = new Map([[1, 0], [3, 50]]);
-  controller.terminalStream.ackedSeq = 0;
-  controller.terminalAck(PANE, 3);
-  assert.deepEqual(credited, []);
-  assert.equal(controller.terminalStream.ackedSeq, 1);
-  assert.equal(controller.terminalStream.pendingBytes.has(3), true);
-});
-
-// ---- F3 釋放順序（走真實 releaseTerminal / unsubscribeTerminal）----
-
-test('releaseTerminal 清空訂閱並關閉串流', () => {
-  const { controller, getClosed } = makeController();
-  controller.releaseTerminal();
-  assert.equal(controller.terminalSubscribed, null);
-  assert.equal(controller.terminalStream, null);
-  assert.equal(getClosed(), true);
-});
-
-test('unsubscribeTerminal 只釋放對應 pane，其他 pane 保留', () => {
-  const { controller, getClosed } = makeController();
-  controller.unsubscribeTerminal('other-pane');
-  assert.equal(controller.terminalSubscribed, PANE);
-  assert.equal(getClosed(), false);
-  controller.unsubscribeTerminal(PANE);
-  assert.equal(controller.terminalSubscribed, null);
-  assert.equal(getClosed(), true);
-});
-
-// ---- F2 同 pane 模式競態 ----
-
-test('同 pane 模式競態：晚到的舊附接被丟棄並關閉', async () => {
-  const controller = Object.create(Controller.prototype) as any;
-  controller.snapshot = { panes: [pane()], agents: [pane()] };
-  controller.terminalSubscribed = null;
-  controller.terminalGeneration = 0;
-  controller.terminalStream = null;
-  controller.teardownTerminalStream = () => { controller.terminalStream = null; };
-  controller.pushTerminalFrame = () => {};
-  controller.post = () => {};
-  const resolvers: Record<string, () => void> = {};
-  const streams: Record<string, any> = {};
-  controller.client = {
-    terminalSize: async () => ({ cols: 80, rows: 24 }),
-    attach: (_paneId: string, req: any) => new Promise((resolve) => {
-      const key = req.observe ? 'ro' : 'rw';
-      streams[key] = { closed: false, close() { this.closed = true; }, onData() {}, onResize() {}, onClose() {} };
-      resolvers[key] = () => resolve(streams[key]);
-    }),
+function fakeStream(initialData = '初始畫面') {
+  const credited: number[] = [];
+  let closed = false;
+  let write!: (data: string) => void;
+  return {
+    result: { terminal: { cols: 92, rows: 32 } },
+    credited,
+    credit: (size: number) => credited.push(size),
+    close: () => { closed = true; },
+    isClosed: () => closed,
+    onData: (callback: typeof write) => { write = callback; write(initialData); },
+    onResize() {}, onClose() {},
+    write: (data: string) => write(data),
   };
-  const rw = controller.subscribeTerminal(PANE, false);
-  const ro = controller.subscribeTerminal(PANE, true);
-  await new Promise((r) => setImmediate(r)); // 讓 terminalSize await 恢復並呼叫 attach
-  resolvers.ro(); // 唯讀先完成
-  await ro;
-  assert.equal(controller.terminalStream.mode, 'readonly');
-  resolvers.rw(); // 打字後到
-  await rw;
-  assert.equal(streams.rw.closed, true, '晚到的舊打字串流被關閉');
-  assert.equal(controller.terminalStream.stream, streams.ro, '唯讀串流仍是目前串流');
+}
+
+test('唯讀訂閱在 DATA 之前送出 reset，並只釋放對應的 pane', async () => {
+  const frames: any[] = [];
+  const stream = fakeStream();
+  const mirror = new TerminalMirrorSession({
+    terminalSize: async () => ({ cols: 80, rows: 24 }),
+    attach: async (paneId: string, request: unknown) => {
+      assert.equal(paneId, PANE);
+      assert.deepEqual(request, { cols: 80, rows: 24, observe: true, resizeNotifications: true });
+      return stream;
+    },
+  }, (frame: unknown) => frames.push(frame));
+  await mirror.subscribe(PANE);
+  assert.deepEqual(frames, [
+    { type: 'terminalFrame', paneId: PANE, streamId: 1, seq: 1, reset: true, cols: 92, rows: 32 },
+    { type: 'terminalFrame', paneId: PANE, streamId: 1, seq: 2, data: '初始畫面' },
+  ]);
+  mirror.unsubscribe('other-pane');
+  assert.equal(stream.isClosed(), false);
+  mirror.unsubscribe(PANE);
+  assert.equal(stream.isClosed(), true);
+});
+
+test('側邊欄和編輯器獨立提供背壓，關閉編輯器保留側邊欄串流', async () => {
+  const streams = [fakeStream('sidebar'), fakeStream('editor')];
+  let attached = 0;
+  const client = {
+    terminalSize: async () => ({ cols: 80, rows: 24 }),
+    attach: async () => streams[attached++],
+  };
+  const sidebarFrames: any[] = [], editorFrames: any[] = [];
+  const sidebar = new TerminalMirrorSession(client, (frame: unknown) => sidebarFrames.push(frame));
+  const editor = new TerminalMirrorSession(client, (frame: unknown) => editorFrames.push(frame));
+  await sidebar.subscribe(PANE);
+  await editor.subscribe(PANE);
+  assert.equal(sidebarFrames.at(-1).data, 'sidebar');
+  assert.equal(editorFrames.at(-1).data, 'editor');
+  editor.ack(PANE, editorFrames[0].streamId, 2);
+  assert.deepEqual(streams[0].credited, []);
+  assert.deepEqual(streams[1].credited, [6]);
+  editor.release();
+  assert.equal(streams[1].isClosed(), true);
+  assert.equal(streams[0].isClosed(), false);
+  streams[0].write('still live');
+  sidebar.ack(PANE, sidebarFrames[0].streamId, 3);
+  assert.equal(sidebarFrames.at(-1).data, 'still live');
+  assert.deepEqual(streams[0].credited, [17]);
+  sidebar.release();
+});
+
+test('訂閱過程切換 pane，晚到的附接會關閉', async () => {
+  let finishAttach!: (stream: ReturnType<typeof fakeStream>) => void;
+  const stream = fakeStream();
+  const mirror = new TerminalMirrorSession({
+    terminalSize: async () => ({ cols: 80, rows: 24 }),
+    attach: () => new Promise((resolve) => { finishAttach = resolve; }),
+  }, () => assert.fail('released mirror received a frame'));
+  const attaching = mirror.subscribe(PANE);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  mirror.unsubscribe(PANE);
+  finishAttach(stream);
+  await attaching;
+  assert.equal(stream.isClosed(), true);
+});
+
+test('重訂同一個 pane 後忽略舊串流的 ACK', async () => {
+  const first = fakeStream('first'), second = fakeStream('second');
+  const streams = [first, second];
+  const frames: any[] = [];
+  const mirror = new TerminalMirrorSession({
+    terminalSize: async () => ({ cols: 80, rows: 24 }),
+    attach: async () => streams.shift(),
+  }, (frame: unknown) => frames.push(frame));
+  await mirror.subscribe(PANE);
+  mirror.release();
+  await mirror.subscribe(PANE);
+  mirror.ack(PANE, frames[0].streamId, 2);
+  assert.deepEqual(second.credited, []);
+  mirror.ack(PANE, frames[2].streamId, 2);
+  assert.deepEqual(second.credited, [6]);
+  mirror.release();
+});
+
+test('開啟原生終端機時保留唯讀鏡像', async () => {
+  const { controller, getNativeOpened } = makeController();
+  const stream = fakeStream();
+  controller.terminalMirrors = new Set();
+  controller.client = { terminalSize: async () => ({ cols: 80, rows: 24 }), attach: async () => stream };
+  const mirror = controller.createTerminalMirror(() => {});
+  await mirror.session.subscribe(PANE);
+  await controller.openNativeTerminal(PANE);
+  assert.equal(getNativeOpened(), PANE);
+  assert.equal(stream.isClosed(), false);
+  mirror.dispose();
 });

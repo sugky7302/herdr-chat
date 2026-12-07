@@ -47,8 +47,8 @@ function task() {
 function controller() {
   const result = Object.create(Controller.prototype);
   Object.assign(result, {
-    gitRoot: '/repo', collaborationReady: Promise.resolve(), queues: new Map(), delivering: new Map(),
-    transcriptSnapshots: new Map(), screenPanes: new Set(), nextQueueId: 1,
+    gitRoot: '/repo', collaborationReady: Promise.resolve(), delivering: new Set(),
+    transcriptSnapshots: new Map(), transcriptViews: new Map(),
     memento: { get: (_key: string, fallback: unknown) => fallback },
     post: () => undefined, scheduleRefresh: () => undefined, claudeMemEnabled: () => true,
     readScreen: async () => '',
@@ -100,6 +100,39 @@ test('an old tab still displayed during worktree refresh is bound to its own wor
 
   assert.equal(created.tabId, 'tab-a');
   assert.equal(created.checkoutPath, '/repo/a');
+});
+
+test('opening and creating in another space bind actions to that space checkout', async () => {
+  const c = controller();
+  c.state.spaces = [{ id: 'space-b', cwd: '/outside/project', projectWorktree: false }];
+  c.state.tabs[0].spaceId = 'space-b';
+  c.snapshot.tabs[0].space_id = 'space-b';
+  c.snapshot.workspaces.push({ workspace_id: 'workspace-a', cwd: '/outside/project' });
+  const launched: unknown[] = [];
+  c.client = {
+    worktrees: async (cwd: string) => {
+      assert.equal(cwd, '/outside/project');
+      return { source: { repo_root: '/outside/project' } };
+    },
+    launch: async (options: unknown) => { launched.push(options); return 'new-pane'; },
+  };
+  c.refresh = async () => undefined;
+  let created: any;
+  c.collaboration = {
+    getTaskForTab: () => undefined, getTasks: () => [],
+    ensureTask: async (input: unknown) => { created = input; return task(); },
+  };
+  await c.openTask('tab-a');
+  assert.equal(created.repositoryRoot, '/outside/project');
+  assert.equal(created.checkoutPath, '/outside/project');
+  assert.equal(c.paneCheckout('planner-a'), '/outside/project');
+  await c.newTab('space-b');
+  await c.newAgent('__shell__', 'tab-a', undefined, undefined, 'space-b');
+  assert.deepEqual(launched.map(({ cwd, spaceId }: any) => [cwd, spaceId]), [
+    ['/outside/project', 'space-b'], ['/outside/project', 'space-b'],
+  ]);
+  await assert.rejects(c.newTab('closed'), /Space/);
+  await assert.rejects(c.saveProjectDefault('claude', 'different', undefined, 'tab-a', 'space-b'), /VS Code/);
 });
 
 test('memory save remains bound to the task and checkout that initiated it across a UI switch', async () => {
@@ -155,10 +188,10 @@ test('a manually started agent in the same task tab can save a selected message 
   const worker = pane('manual-worker', 'tab-a', 'manual-session');
   c.snapshot.panes.push(worker);
   c.snapshot.agents.push(worker);
-  c.openPaneId = worker.pane_id;
   c.livePanes = async () => [pane(), worker];
   c.transcripts = { read: async () => ({ paneId: worker.pane_id, source: 'claude', messages: [{ role: 'assistant', text: 'Keep 401 for expired tokens.' }] }) };
-  await c.pushTranscript();
+  c.observeTranscript(worker.pane_id, () => {});
+  await c.transcriptViews.get(worker.pane_id).refreshing;
   c.openTask = async () => task();
   const registrations: unknown[] = [];
   let savedInput: any;
@@ -180,9 +213,9 @@ test('a manually started agent in the same task tab can save a selected message 
 
 test('memory source from a replaced native session is rejected before contacting Claude-mem', async () => {
   const c = controller();
-  c.openPaneId = 'planner-a';
   c.transcripts = { read: async () => ({ paneId: 'planner-a', source: 'claude', messages: [{ role: 'assistant', text: 'Original session message.' }] }) };
-  await c.pushTranscript();
+  c.observeTranscript('planner-a', () => {});
+  await c.transcriptViews.get('planner-a').refreshing;
   c.openTask = async () => task();
   c.livePanes = async () => [pane('planner-a', 'tab-a', 'replacement-session')];
   let writes = 0;
@@ -196,17 +229,11 @@ test('memory source from a replaced native session is rejected before contacting
   assert.equal(writes, 0);
 });
 
-test('inserting a queued message into a retired planner is blocked without losing the queue item', async () => {
+test('sending to a retired planner is blocked before contacting Herdr', async () => {
   const c = controller();
-  const item = { id: 3, text: 'Continue planning', attachments: [] };
-  c.queues.set('planner-a', [item]);
-  let sent = 0;
   c.plannerReadOnly = () => '這個規劃者已交接';
-  c.deliverNow = async () => { sent++; };
-
-  await assert.rejects(c.insertQueued('planner-a', 3), /已交接/);
-  assert.equal(sent, 0);
-  assert.deepEqual(c.queues.get('planner-a'), [item]);
+  c.deliverNow = async () => assert.fail('retired planner received a prompt');
+  await assert.rejects(c.send('planner-a', 'Continue planning'), /已交接/);
 });
 
 test('handoff occurring during model settings persistence prevents late delivery to the old planner', async () => {
@@ -220,7 +247,7 @@ test('handoff occurring during model settings persistence prevents late delivery
   c.client = { send: async () => { sent++; } };
   c.collaboration = { getTaskForTab: () => task(), recordUserMessage: async () => undefined };
 
-  const sending = c.deliverNow('planner-a', 'Make the next plan');
+  const sending = c.send('planner-a', 'Make the next plan');
   await entered.promise;
   retired = true;
   remembering.resolve();
@@ -229,95 +256,53 @@ test('handoff occurring during model settings persistence prevents late delivery
   assert.equal(sent, 0);
 });
 
-test('editing or cancelling an unsent queued message never preserves it as an executed user instruction', async () => {
-  const c = controller();
-  c.snapshot.panes[0].agent_status = 'working';
-  c.snapshot.agents[0].agent_status = 'working';
-  c.plannerReadOnly = () => undefined;
-  c.openTask = async () => task();
-  c.pushTranscript = async () => undefined;
-  c.scheduleCheckpoints = () => undefined;
-  let records = 0, nativeSends = 0;
-  c.collaboration = {
-    getTaskForTab: () => task(),
-    recordUserMessage: async () => { records++; },
-    prepareCheckpoint: async () => task(),
-  };
-  c.client = { send: async () => { nativeSends++; } };
-
-  await c.send('planner-a', 'Incorrect instruction');
-  const queued = c.queues.get('planner-a')[0];
-  await c.updateQueued('planner-a', queued.id, 'Revised instruction');
-  assert.equal(c.queues.get('planner-a')[0].text, 'Revised instruction');
-  c.removeQueued('planner-a', queued.id);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-
-  assert.equal(records, 0);
-  assert.equal(nativeSends, 0);
-  assert.deepEqual(c.queues.get('planner-a'), []);
-});
-
-test('queued messages wait for core idle and retain their original session identity', async () => {
+test('a working agent receives the message directly and collaboration records delivery', async () => {
   const c = controller();
   const live = pane();
+  live.agent_status = 'working';
   c.snapshot.panes = [live];
   c.snapshot.agents = [live];
   c.openTask = async () => task();
   c.presets = () => [];
-  const sent: any[] = [];
-  c.client = { send: async (...args: any[]) => { sent.push(args); } };
-  live.agent_status = 'working';
-  await c.send('planner-a', 'Queued prompt');
+  const sent: unknown[][] = [], recorded: unknown[][] = [];
+  c.client = { send: async (...args: unknown[]) => { sent.push(args); } };
+  c.collaboration = { getTaskForTab: () => task(), recordUserMessage: async (...args: unknown[]) => { recorded.push(args); } };
 
-  live.agent_status = 'done';
-  c.drainQueues();
-  assert.equal(sent.length, 0);
-  live.agent_status = 'idle';
-  live.agent_session.value = 'replacement-session';
-  c.drainQueues();
-  assert.equal(sent.length, 0);
+  await c.send('planner-a', 'Continue', { attachments: ['/repo/a/input.md'] });
 
-  live.agent_session.value = 'session-a';
-  c.drainQueues();
-  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(sent, [[
-    'planner-a', 'Queued prompt',
-    { expectedInstance: 'instance-a', expectedSession: live.agent_session, idleOnly: true },
+    'planner-a', 'Continue\n\n@input.md', { expectedInstance: 'instance-a', expectedSession: live.agent_session },
   ]]);
-  assert.deepEqual(c.queues.get('planner-a'), []);
+  assert.deepEqual(recorded, [['task-a', 'planner-a', 'Continue\n\n@input.md']]);
 });
 
-test('an uncertain send remains visible and neither the queue nor manual insertion retries it', async () => {
+test('a direct send rejects a replaced session and releases the send lock', async () => {
+  const c = controller();
+  const opening = deferred();
+  c.openTask = () => opening.promise;
+  c.client = { send: async () => assert.fail('replacement session received a prompt') };
+  const sending = c.send('planner-a', 'Original session only');
+  await assert.rejects(c.send('planner-a', 'Concurrent send'), /正在向這個終端機送出訊息/);
+  c.snapshot.panes = [pane('planner-a', 'tab-a', 'replacement-session')];
+  c.snapshot.agents = c.snapshot.panes;
+  opening.resolve();
+  await assert.rejects(sending, /工作階段已變更/);
+  assert.equal(c.delivering.size, 0);
+});
+
+test('an uncertain send is reported without retry or recording delivery', async () => {
   const c = controller();
   c.openTask = async () => task();
   c.presets = () => [];
+  c.collaboration = { getTaskForTab: () => task(), recordUserMessage: async () => assert.fail('delivery was unconfirmed') };
   let sends = 0;
   c.client = { send: async () => {
     sends++;
     throw new HerdrError('timeout', 'Core response was lost', true);
   } };
   await assert.rejects(c.send('planner-a', 'Might have reached the agent'), /待確認/);
-  const item = c.queues.get('planner-a')[0];
-  assert.equal(item.uncertain, true);
-  c.drainQueues();
-  await assert.rejects(c.insertQueued('planner-a', item.id), /待確認/);
   assert.equal(sends, 1);
-});
-
-test('an explicitly sent message reaches a core terminal once when agent status is unavailable', async () => {
-  const c = controller();
-  const live = pane();
-  live.agent_status = 'unknown';
-  c.snapshot.panes = [live];
-  c.snapshot.agents = [live];
-  c.openTask = async () => task();
-  c.presets = () => [];
-  const sent: any[] = [];
-  c.client = { send: async (...args: any[]) => { sent.push(args); } };
-  await c.send('planner-a', 'Manual message', { mode: 'now' });
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0][2].idleOnly, false);
-  assert.deepEqual(c.queues.get('planner-a'), []);
+  assert.equal(c.delivering.size, 0);
 });
 
 test('handoff checkpoint never attributes the current pane session transcript to an older participant session', async () => {
@@ -325,12 +310,12 @@ test('handoff checkpoint never attributes the current pane session transcript to
   const currentPane = pane('planner-a', 'tab-a', 'session-b');
   c.snapshot.panes = [currentPane];
   c.snapshot.agents = [currentPane];
-  c.openPaneId = 'planner-a';
   c.livePanes = async () => [currentPane];
   c.transcripts = {
     read: async () => ({ paneId: 'planner-a', source: 'claude', messages: [{ role: 'assistant', text: 'OTHER_SESSION_PRIVATE_TRANSCRIPT' }] }),
   };
-  await c.pushTranscript();
+  c.observeTranscript('planner-a', () => {});
+  await c.transcriptViews.get('planner-a').refreshing;
 
   const checkpoint = await c.captureCheckpoint(task());
   assert.doesNotMatch(checkpoint, /OTHER_SESSION_PRIVATE_TRANSCRIPT/);

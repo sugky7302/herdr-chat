@@ -30,6 +30,7 @@ export interface TaskHost {
   persist(): void;
   state(): ProjectState | null;
   chat: ChatView;
+  pinned?: boolean;
   title(tab: TabView): string;
   paneToolbar(paneId: string): HTMLElement;
   openAgent(paneId: string): void;
@@ -39,8 +40,6 @@ export interface TaskHost {
   newAgent(tabId: string): void;
   /** 這個 agent 的輸入框裡有還沒送出的訊息時，回傳表示草稿的圖示。 */
   draftMark(paneId: string): HTMLElement | null;
-  /** 從對話頁切到協作/記憶內頁時通知，讓呼叫端釋放終端機抽屜。 */
-  onChatLeave?(): void;
 }
 
 interface HandoffDraft {
@@ -135,9 +134,7 @@ export class TaskView {
   }
 
   archivedTasks(): CollaborationTask[] {
-    const state = this.host.state();
-    const checkout = state?.worktrees.find((tree) => tree.current)?.path ?? state?.repoRoot;
-    return this.tasks.filter((task) => task.status === 'archived' && (!checkout || task.checkoutPath === checkout));
+    return this.tasks.filter((task) => task.status === 'archived');
   }
 
   archivedTab(tabId: string): TabView | undefined {
@@ -217,7 +214,7 @@ export class TaskView {
     this.pageMenuOpen = false;
     this.ui.pages[this.tab.tabId] = page;
     this.host.persist();
-    if (page === 'chat' && this.routePane) this.host.openTab(this.tab.tabId);
+    if (page === 'chat' && this.routePane && !this.host.pinned) this.host.openTab(this.tab.tabId);
     else this.refreshCurrent();
   }
 
@@ -297,7 +294,7 @@ export class TaskView {
       ? pending ? t("Previous planner: {0} · paused for handoff", identityName(planner)) : t("Planner: {0}", identityName(planner))
       : t("No collaboration planner enabled");
     const toolbar = h('div', { class: 'toolbar task-title' },
-      this.backButton(),
+      this.host.pinned ? null : this.backButton(),
       h('h2', { title: this.host.title(tab) }, this.host.title(tab)),
       h('div', { class: 'spacer' }),
       this.renderPageMenu(),
@@ -393,7 +390,6 @@ export class TaskView {
       this.recordsKey = this.dispatchKey = '';
       this.content!.replaceChildren();
       this.host.send({ type: 'openPane', paneId: null });
-      this.host.onChatLeave?.();
       if (page === 'collaboration') this.content!.append(h('div', { class: 'task-dispatch' }), h('div', { class: 'task-records' }));
     }
     if (page === 'collaboration') this.renderCollaboration();

@@ -40,8 +40,18 @@ export interface AgentView {
   focused: boolean;
 }
 
+export interface SpaceView {
+  id: string;
+  label: string;
+  cwd: string;
+  focused: boolean;
+  projectWorktree: boolean;
+  desktop: boolean;
+}
+
 export interface TabView {
   tabId: string;
+  spaceId?: string;
   label: string;
   number: number;
   focused: boolean;
@@ -61,6 +71,7 @@ export interface ProjectState {
   workspaceId: string | null;
   workspaceLabel: string | null;
   canCreateDesktopSpace?: boolean;
+  spaces: SpaceView[];
   tabs: TabView[];
   presets: PresetView[];
 }
@@ -109,18 +120,20 @@ export interface Usage {
   secondaryResetsAt?: number;
 }
 
+export interface ConversationDraft {
+  text: string;
+  model?: string;
+  effort?: string;
+  modelDirty?: boolean;
+  effortDirty?: boolean;
+  attachments?: string[];
+}
+
 export interface CompletionItem {
   label: string;
   insert: string;
   description?: string;
   kind: 'command' | 'file';
-}
-
-export interface QueuedView {
-  id: number;
-  text: string;
-  attachments: string[];
-  delivery?: 'uncertain' | 'paused';
 }
 
 export interface Transcript {
@@ -130,14 +143,10 @@ export interface Transcript {
   model?: string;
   effort?: string;
   usage?: Usage;
-  /** 等待送出的訊息（agent 工作中時排隊）。 */
-  queue?: QueuedView[];
   /** agent 跳出的確認畫面中的選項。 */
   dialog?: { number: number; text: string; highlighted: boolean; description?: string }[];
   dialogTitle?: string;
   dialogQuestion?: string;
-  /** 終端機目前的畫面。agent 等待回應或使用者開啟終端機檢視時才有。 */
-  screen?: string;
 }
 
 /**
@@ -148,11 +157,9 @@ export interface TranscriptPatchMeta {
   model?: string | null;
   effort?: string | null;
   usage?: Usage | null;
-  queue?: QueuedView[];
   dialog?: Transcript['dialog'] | null;
   dialogTitle?: string | null;
   dialogQuestion?: string | null;
-  screen?: string | null;
 }
 
 export interface TranscriptPatch {
@@ -168,7 +175,7 @@ export type ToWebview =
   | { type: 'state'; state: ProjectState }
   | { type: 'collaborationState'; tasks: CollaborationTask[] }
   | { type: 'taskOperation'; tabId: string; operationId: string; kind: 'memory' | 'handoff' | 'delegate' | 'planner' | 'checkpoint' | 'answer'; error?: string; memoryId?: MemoryId; checkpoint?: string }
-  | { type: 'transcript'; transcript: Transcript }
+  | { type: 'transcript'; transcript: Transcript; revision?: number }
   | TranscriptPatch
   | { type: 'navigate'; view: 'history' | 'newAgent' | 'settings' }
   | { type: 'cycleAgent'; delta: 1 | -1 }
@@ -176,14 +183,16 @@ export type ToWebview =
   | { type: 'settingsOperation'; operationId: string; snapshot?: SettingsSnapshot; error?: string; output?: string }
   | { type: 'openedPane'; paneId: string }
   | { type: 'webviewVisible' }
+  | { type: 'conversationDraft'; paneId: string; draft: ConversationDraft }
   | { type: 'completions'; requestId: number; items: CompletionItem[] }
   | { type: 'attachments'; paneId: string; paths: string[] }
-  | { type: 'queuedUpdated'; paneId: string; id: number; error?: string }
+  | { type: 'sendResult'; paneId: string; requestId: number; error?: string }
   | { type: 'busy'; busy: boolean; text?: string }
   | { type: 'error'; text: string }
   | {
       type: 'terminalFrame';
       paneId: string;
+      streamId: number;
       /** 每次推送到 webview 的串流序號（由 host 遞增）。 */
       seq: number;
       /** 重置畫面並套用 cols/rows（新訂閱或重連時）。 */
@@ -200,6 +209,8 @@ export type FromWebview =
   | { type: 'ready' }
   | { type: 'refresh' }
   | { type: 'openPane'; paneId: string | null }
+  | { type: 'openConversationEditor'; paneId: string; draft?: ConversationDraft }
+  | { type: 'conversationDraft'; paneId: string; draft: ConversationDraft }
   | { type: 'openTask'; tabId: string }
   | { type: 'saveTaskMemory'; tabId: string; operationId: string; title: string; text: string; provider?: MemoryProvider; source?: { paneId: string; messageIndex: number; role: ChatRole; text: string } }
   | { type: 'deleteTaskMemory'; tabId: string; operationId: string; memoryId: MemoryId }
@@ -210,23 +221,19 @@ export type FromWebview =
   | { type: 'disableCollaboration'; tabId: string; operationId: string }
   | { type: 'copyCollaborationPrompt'; tabId: string }
   | { type: 'answerTaskRequest'; tabId: string; requestId: string; operationId: string; text: string }
-  | { type: 'focusTab'; tabId: string }
   | { type: 'focusPaneInHerdr'; paneId: string }
-  | { type: 'newTab' }
-  | { type: 'newAgent'; presetId: string; tabId: string | null; model?: string; effort?: string; saveAsDefault?: boolean }
+  | { type: 'newTab'; spaceId: string }
+  | { type: 'newAgent'; presetId: string; tabId: string | null; spaceId?: string; model?: string; effort?: string; saveAsDefault?: boolean }
   | {
       type: 'send';
+      requestId: number;
       paneId: string;
       text: string;
       model?: string;
       effort?: string;
       attachments?: string[];
-      /** now：agent 工作中也立刻插入；queue（預設）：工作中先排隊。 */
-      mode?: 'queue' | 'now';
+      draft?: ConversationDraft;
     }
-  | { type: 'removeQueued'; paneId: string; id: number }
-  | { type: 'updateQueued'; paneId: string; id: number; text: string }
-  | { type: 'insertQueued'; paneId: string; id: number }
   | { type: 'chooseOption'; paneId: string; number: number }
   | { type: 'renameTab'; tabId: string }
   | { type: 'closeTab'; tabId: string }
@@ -239,11 +246,9 @@ export type FromWebview =
   | { type: 'refreshCommands'; paneId: string }
   | { type: 'interrupt'; paneId: string }
   | { type: 'keys'; paneId: string; keys: string[] }
-  | { type: 'showScreen'; paneId: string; show: boolean }
-  | { type: 'terminalSubscribe'; paneId: string; observe?: boolean }
+  | { type: 'terminalSubscribe'; paneId: string; observe: true }
   | { type: 'terminalUnsubscribe'; paneId: string }
-  | { type: 'terminalAck'; paneId: string; seq: number }
-  | { type: 'terminalInput'; paneId: string; data: string }
+  | { type: 'terminalAck'; paneId: string; streamId: number; seq: number }
   | { type: 'openNativeTerminal'; paneId: string }
   | { type: 'switchWorktree'; path: string }
   | { type: 'createWorktree'; branch: string }

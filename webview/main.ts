@@ -5,13 +5,14 @@ import type {
   FromWebview,
   PresetView,
   ProjectState,
+  SpaceView,
   TabView,
   ToWebview,
 } from '../src/shared';
 import { ChatView, type Draft } from './chat';
 import { TaskView, type TaskUiState } from './task';
 import { SettingsView } from './settings';
-import { TerminalDrawer } from './terminalDrawer';
+import { TerminalMirror } from './terminalMirror';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: FromWebview): void;
@@ -29,14 +30,18 @@ type Route =
   | { view: 'tab'; tabId: string }
   | { view: 'archivedTask'; tabId: string }
   | { view: 'pane'; paneId: string }
-  | { view: 'newAgent'; tabId: string | null };
+  | { view: 'newAgent'; tabId: string | null; spaceId?: string };
 
 const saved = vscode.getState() ?? {};
-let route: Route | null = saved.route ?? null;
+const editorPaneId = document.body.dataset.editorPane ? decodeURIComponent(document.body.dataset.editorPane) : undefined;
+let route: Route | null = editorPaneId ? { view: 'pane', paneId: editorPaneId } : saved.route ?? null;
 let state: ProjectState | null = null;
+let focusEditorInput = Boolean(editorPaneId);
 let busyText: string | null = null;
 let errorText: string | null = null;
 let creatingWorktree = false;
+let spaceScrollTop = 0;
+const collapsedSpaces = new Set<string>(saved.collapsedSpaces ?? []);
 const drafts: Record<string, Draft> = saved.drafts ?? {};
 const taskUi: TaskUiState = {
   pages: saved.taskUi?.pages ?? {},
@@ -53,7 +58,7 @@ function send(message: FromWebview): void {
 }
 
 function persist(): void {
-  vscode.setState({ route, drafts, taskUi });
+  vscode.setState({ route, drafts, taskUi, collapsedSpaces: [...collapsedSpaces] });
 }
 
 function go(next: Route): void {
@@ -69,8 +74,6 @@ function changeRoute(next: Route): void {
   errorText = null;
   persist();
   if (next.view !== 'pane' && next.view !== 'tab') send({ type: 'openPane', paneId: null });
-  if (next.view === 'pane') terminalDrawer.syncPane(next.paneId);
-  else if (terminalDrawer.isOpen) terminalDrawer.close(true);
   render();
 }
 
@@ -87,7 +90,7 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
       break;
     }
     case 'transcript':
-      if (taskView.acceptsTranscript(message.transcript.paneId)) chat.setTranscript(message.transcript);
+      if (taskView.acceptsTranscript(message.transcript.paneId)) chat.setTranscript(message.transcript, message.revision);
       break;
     case 'transcriptPatch':
       if (taskView.acceptsTranscript(message.paneId)) chat.applyPatch(message);
@@ -99,14 +102,18 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
     case 'taskOperation':
       taskView.finishOperation(message);
       break;
-    case 'queuedUpdated':
-      chat.finishQueueEdit(message.paneId, message.id, message.error);
+    case 'conversationDraft':
+      chat.receiveDraft(message.paneId, message.draft);
+      if (!editorPaneId && route?.view === 'history') render();
+      break;
+    case 'sendResult':
+      chat.finishSend(message.paneId, message.requestId, message.error);
       break;
     case 'terminalFrame':
-      terminalDrawer.handleFrame(message);
+      terminalMirror.handleFrame(message);
       break;
     case 'webviewVisible':
-      terminalDrawer.resubscribe();
+      terminalMirror.resubscribe();
       break;
     case 'completions':
       chat.onCompletions(message.requestId, message.items);
@@ -117,7 +124,11 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
     case 'navigate':
       if (message.view === 'history') go({ view: 'history' });
       else if (message.view === 'settings') go({ view: 'settings' });
-      else go({ view: 'newAgent', tabId: currentTabId() });
+      else {
+        const tabId = currentTabId();
+        const tab = tabId ? findTab(tabId) : undefined;
+        go({ view: 'newAgent', tabId: tab?.tabId ?? null, spaceId: tab?.spaceId });
+      }
       break;
     case 'cycleAgent':
       cycleAgent(message.delta);
@@ -144,10 +155,9 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
 
 /** 路由指向的 tab 或 pane 已經不存在時，退回上一層。 */
 function fixRoute(): void {
-  if (!state) return;
+  if (!state || editorPaneId) return;
   if (!route) {
-    const focused = state.tabs.find((tab) => tab.focused) ?? state.tabs[0];
-    route = focused ? { view: 'tab', tabId: focused.tabId } : { view: 'history' };
+    route = { view: 'history' };
     send({ type: 'openPane', paneId: null });
     return;
   }
@@ -157,7 +167,7 @@ function fixRoute(): void {
     const stillLoading = busyText !== null;
     if (!stillLoading) route = { view: 'history' };
   }
-  if (route.view === 'newAgent' && route.tabId && !findTab(route.tabId)) route = { view: 'newAgent', tabId: null };
+  if (route.view === 'newAgent' && route.tabId && !findTab(route.tabId)) route = { ...route, tabId: null };
 }
 
 function findTab(tabId: string): TabView | undefined {
@@ -278,6 +288,8 @@ function render(): void {
   const focusedId = active?.id;
   const selection =
     active && 'selectionStart' in active && active.selectionStart != null ? [active.selectionStart, active.selectionEnd ?? 0] : null;
+  const spaceList = app.querySelector<HTMLElement>('main.space-list');
+  if (spaceList) spaceScrollTop = spaceList.scrollTop;
   const task = app.querySelector<HTMLElement>('main.task');
   const tabId = currentTabId();
   const tab = tabId ? findTab(tabId) ?? taskView.archivedTab(tabId) : undefined;
@@ -293,7 +305,10 @@ function render(): void {
     app.querySelector(':scope > .error')?.remove();
   } else {
     app.replaceChildren(renderHeader(), renderMain());
+    const nextSpaceList = app.querySelector<HTMLElement>('main.space-list');
+    if (nextSpaceList) nextSpaceList.scrollTop = spaceScrollTop;
   }
+  if (!terminalMirror.root.isConnected) terminalMirror.close();
   if (busyText) app.append(h('div', { class: 'busy', role: 'status' }, h('span', { class: 'spinner' }), busyText));
   if (errorText)
     app.append(
@@ -306,9 +321,17 @@ function render(): void {
       if (selection) element.setSelectionRange(selection[0], selection[1]);
     }
   }
+  if (focusEditorInput) {
+    const input = app.querySelector<HTMLTextAreaElement>('.composer textarea');
+    if (input) {
+      focusEditorInput = false;
+      if (!input.disabled) input.focus();
+    }
+  }
 }
 
 function renderHeader(): HTMLElement {
+  if (editorPaneId) return h('header', { hidden: true });
   if (!state) return h('header', { class: 'header' }, h('span', { class: 'muted' }, t("Connecting to herdr…")));
   const worktreeSelect = state.worktrees.length
     ? h(
@@ -338,7 +361,16 @@ function renderHeader(): HTMLElement {
   const header = h(
     'header',
     { class: 'header' },
-    h('div', { class: 'repo' }, icon('repo'), h('strong', {}, state.repoName ?? 'herdr'), worktreeSelect),
+    h('div', { class: 'repo' },
+      route?.view !== 'history' && state.connected
+        ? h('button', {
+          type: 'button', class: 'link space-home', onclick: () => go({ view: 'history' }),
+        }, t("Herdr spaces"))
+        : null,
+      state.repoName ? icon('repo') : null,
+      h('strong', {}, state.repoName ?? 'herdr'),
+      worktreeSelect,
+    ),
   );
   if (creatingWorktree) {
     const input = h('input', { id: 'branch-input', placeholder: t("New branch name"), 'aria-label': t("New branch name") });
@@ -378,7 +410,7 @@ function renderMain(): HTMLElement {
     const tab = taskView.archivedTab(route.tabId);
     return tab ? taskView.mount(tab) : h('main', {}, toolbar(t("Archived history"), { view: 'history' }), h('p', { class: 'muted pad' }, t("Loading this task’s records…")));
   }
-  if (!state.connected || (state.error && !state.repoRoot)) {
+  if (!state.connected) {
     if (route?.view === 'history' && taskView.archivedTasks().length) return renderHistory();
     return h(
       'main',
@@ -390,13 +422,8 @@ function renderMain(): HTMLElement {
         : null,
     );
   }
-  if (!state.workspaceId) {
-    return h(
-      'main',
-      { class: 'empty' },
-      h('p', {}, t("This worktree has no workspace in herdr yet.")),
-      h('button', { onclick: () => send({ type: 'createWorkspace' }) }, t("Create workspace in herdr")),
-    );
+  if (editorPaneId && !findAgent(editorPaneId)) {
+    return h('main', { class: 'empty' }, h('p', {}, t("This pane is closed.")));
   }
   switch (route?.view) {
     case 'tab':
@@ -404,7 +431,7 @@ function renderMain(): HTMLElement {
     case 'pane':
       return renderPane(route.paneId);
     case 'newAgent':
-      return renderNewAgent(route.tabId);
+      return renderNewAgent(route.tabId, route.spaceId);
     default:
       return renderHistory();
   }
@@ -454,60 +481,86 @@ function tabTitle(tab: TabView): string {
 }
 
 function renderHistory(): HTMLElement {
-  const tabs = state!.tabs;
+  const { connected, tabs, spaces, canCreateDesktopSpace } = state!;
   const archives = taskView.archivedTasks();
+  const tabsBySpace = new Map<string, TabView[]>();
+  for (const tab of tabs) {
+    if (!tab.spaceId) continue;
+    const group = tabsBySpace.get(tab.spaceId) ?? [];
+    group.push(tab);
+    tabsBySpace.set(tab.spaceId, group);
+  }
   return h(
     'main',
-    {},
+    { class: 'space-list' },
     toolbar(
-      t("History ({0})", state!.workspaceLabel ?? ''),
+      t("Herdr spaces"),
       null,
-      state!.canCreateDesktopSpace
+      canCreateDesktopSpace
         ? h('button', { class: 'secondary small', type: 'button', onclick: () => send({ type: 'createWorkspace' }) }, t("Create desktop space"))
         : null,
-      state!.connected
-        ? h('button', { class: 'secondary small', onclick: () => send({ type: 'newTab' }) }, t("＋ New task"))
-        : h('button', { class: 'secondary small', type: 'button', onclick: () => send({ type: 'refresh' }) }, t("Reconnect")),
+      !connected ? h('button', { class: 'secondary small', type: 'button', onclick: () => send({ type: 'refresh' }) }, t("Reconnect")) : null,
     ),
-    tabs.length
-      ? h(
-          'ul',
-          { class: 'list' },
-          ...tabs.map((tab) =>
-            rowItem(
-              h(
-                'button',
-                {
-                  class: `row ${tab.focused ? 'active' : ''}`,
-                  onclick: () => {
-                    send({ type: 'focusTab', tabId: tab.tabId });
-                    go({ view: 'tab', tabId: tab.tabId });
-                  },
-                },
-                statusDot(tab.status),
-                h(
-                  'span',
-                  { class: 'row-text' },
-                  h('span', { class: 'row-title' }, tabTitle(tab), tab.agents.some((agent) => hasDraft(agent.paneId)) ? draftMark() : null),
-                  h(
-                    'span',
-                    { class: 'row-sub' },
-                    `#${tab.number} · ${new Intl.ListFormat(getIntlLocale()).format(tab.agents.filter((agent) => agent.kind).map((agent) => agent.kind!)) || t("No agents")}`,
-                  ),
-                ),
-              ),
-              [
-                { icon: 'edit', label: t("Rename"), run: () => send({ type: 'renameTab', tabId: tab.tabId }) },
-                { icon: 'trash', label: t("Close conversation"), run: () => send({ type: 'closeTab', tabId: tab.tabId }) },
-              ],
-            ),
-          ),
-        )
-      : h('p', { class: 'muted pad' }, t("This workspace has no active tasks yet.")),
+    ...spaces.map((space) => renderSpace(space, tabsBySpace.get(space.id) ?? [])),
+    connected && !spaces.length ? h('p', { class: 'muted pad' }, t("No Herdr spaces are available.")) : null,
     archives.length ? h('h3', { class: 'task-section-label pad' }, t("Archived tasks")) : null,
     archives.length ? h('ul', { class: 'list task-archive-list' }, ...archives.map((task) => h('li', {}, h('button', {
       class: 'row', 'data-archive-tab': task.tabId, onclick: () => go({ view: 'archivedTask', tabId: task.tabId }),
-    }, h('span', { class: 'row-text' }, h('span', { class: 'row-title' }, task.title), h('span', { class: 'row-sub' }, t("Delegations: {0} · Memories: {1} · Read-only", task.requests.length, task.memoryReferences.length))))))) : null,
+    }, h('span', { class: 'row-text' }, h('span', { class: 'row-title' }, task.title), h('span', { class: 'row-sub' }, task.checkoutPath), h('span', { class: 'row-sub' }, t("Delegations: {0} · Memories: {1} · Read-only", task.requests.length, task.memoryReferences.length))))))) : null,
+  );
+}
+
+function renderSpace(space: SpaceView, tabs: TabView[]): HTMLElement {
+  return h(
+    'details',
+    {
+      class: 'space-group',
+      'data-space-id': space.id,
+      open: !collapsedSpaces.has(space.id),
+      ontoggle: (event: Event) => {
+        const group = event.currentTarget as HTMLDetailsElement;
+        if (!group.isConnected || group.open === !collapsedSpaces.has(space.id)) return;
+        if (group.open) collapsedSpaces.delete(space.id);
+        else collapsedSpaces.add(space.id);
+        persist();
+      },
+    },
+    h('summary', { id: `space-${space.id}`, title: space.cwd },
+      h('span', { class: 'space-name' }, space.label),
+      h('span', { class: 'space-path' }, space.cwd),
+    ),
+    tabs.length
+      ? h('ul', { class: 'list space-tasks' }, ...tabs.map(renderTaskRow))
+      : h('p', { class: 'muted space-empty' }, t("This space has no active tasks yet.")),
+    h('div', { class: 'space-actions' },
+      h('button', {
+        type: 'button', class: 'secondary small', disabled: busyText !== null,
+        onclick: () => send({ type: 'newTab', spaceId: space.id }),
+      }, t("＋ New task")),
+    ),
+  );
+}
+
+function renderTaskRow(tab: TabView): HTMLElement {
+  return rowItem(
+    h('button',
+      {
+        id: `tab-${tab.tabId}`,
+        class: `row ${tab.focused ? 'active' : ''}`,
+        onclick: () => go({ view: 'tab', tabId: tab.tabId }),
+      },
+      statusDot(tab.status),
+      h('span', { class: 'row-text' },
+        h('span', { class: 'row-title' }, tabTitle(tab), tab.agents.some((agent) => hasDraft(agent.paneId)) ? draftMark() : null),
+        h('span', { class: 'row-sub' },
+          `#${tab.number} · ${new Intl.ListFormat(getIntlLocale()).format(tab.agents.filter((agent) => agent.kind).map((agent) => agent.kind!)) || t("No agents")}`,
+        ),
+      ),
+    ),
+    [
+      { icon: 'edit', label: t("Rename"), run: () => send({ type: 'renameTab', tabId: tab.tabId }) },
+      { icon: 'trash', label: t("Close conversation"), run: () => send({ type: 'closeTab', tabId: tab.tabId }) },
+    ],
   );
 }
 
@@ -525,26 +578,46 @@ const SHELL_PRESET: PresetView = {
   canSwitchEffort: false,
 };
 
-function renderNewAgent(tabId: string | null): HTMLElement {
+function renderNewAgent(tabId: string | null, spaceId?: string): HTMLElement {
   const presets = [...state!.presets.filter((preset) => preset.enabled !== false), { ...SHELL_PRESET, label: t(SHELL_PRESET.label) }];
   const preset = presets.find((item) => item.id === newAgentChoice.presetId) ?? presets[0];
   if (preset && newAgentChoice.presetId !== preset.id) {
     newAgentChoice = { presetId: preset.id, model: preset.defaultModel, effort: preset.defaultEffort };
   }
   const tab = tabId ? findTab(tabId) : undefined;
+  const spaces = state!.spaces;
+  const selectedId = tab?.spaceId ?? spaceId;
+  const projectCheckout = state!.worktrees.find((tree) => tree.current)?.path ?? state!.repoRoot;
+  const space = selectedId ? spaces.find((entry) => entry.id === selectedId)
+    : spaces.find((entry) => entry.cwd === projectCheckout && entry.focused)
+      ?? spaces.find((entry) => entry.cwd === projectCheckout && entry.desktop)
+      ?? spaces.find((entry) => entry.cwd === projectCheckout)
+      ?? spaces.find((entry) => entry.focused) ?? spaces[0];
+  const spaceSelect = h('select', {
+    'aria-label': t("Space"),
+    disabled: busyText !== null,
+    onchange: (event: Event) => {
+      const id = (event.target as HTMLSelectElement).value;
+      go({ view: 'newAgent', tabId: null, spaceId: id });
+    },
+  },
+    !space ? h('option', { value: '', selected: true, disabled: true }, t("Choose a space")) : null,
+    ...spaces.map((entry) => h('option', { value: entry.id, selected: entry.id === space?.id },
+      t("{0} · {1}", entry.label, entry.cwd))),
+  );
   const targetSelect = h(
     'select',
     {
       'aria-label': t("Destination"),
       onchange: (event: Event) => {
         const value = (event.target as HTMLSelectElement).value;
-        route = { view: 'newAgent', tabId: value || null };
+        route = { view: 'newAgent', tabId: value || null, spaceId: space?.id };
         persist();
         render();
       },
     },
     h('option', { value: '', selected: !tab }, t("New conversation (new tab)")),
-    ...state!.tabs.map((item) => h('option', { value: item.tabId, selected: item.tabId === tabId }, t("Join: {0}", tabTitle(item)))),
+    ...state!.tabs.filter((item) => item.spaceId === space?.id).map((item) => h('option', { value: item.tabId, selected: item.tabId === tabId }, t("Join: {0}", tabTitle(item)))),
   );
   return h(
     'main',
@@ -572,6 +645,7 @@ function renderNewAgent(tabId: string | null): HTMLElement {
           ...presets.map((item) => h('option', { value: item.id, selected: item.id === preset?.id }, item.label)),
         ),
       ),
+      h('label', {}, t("Space"), spaceSelect),
       h('label', {}, t("Destination"), targetSelect),
       preset?.models.length
         ? h('label', {}, t("Model"), select(preset.models, newAgentChoice.model, t("Model"), (value) => (newAgentChoice.model = value || undefined), { placeholder: t("Default (agent settings)") }))
@@ -579,7 +653,7 @@ function renderNewAgent(tabId: string | null): HTMLElement {
       preset?.efforts.length
         ? h('label', {}, t('Effort'), select(preset.efforts, newAgentChoice.effort, t('Effort'), (value) => (newAgentChoice.effort = value || undefined), { placeholder: t("Default (agent settings)") }))
         : null,
-      preset && (preset.models.length || preset.efforts.length)
+      space?.projectWorktree && preset && (preset.models.length || preset.efforts.length)
         ? h(
             'label',
             { class: 'checkbox' },
@@ -597,16 +671,17 @@ function renderNewAgent(tabId: string | null): HTMLElement {
         h(
           'button',
           {
-            disabled: !preset || busyText !== null,
+            disabled: !preset || !space || busyText !== null,
             onclick: () =>
-              preset &&
+              preset && space &&
               send({
                 type: 'newAgent',
                 presetId: preset.id,
                 tabId,
+                spaceId: space.id,
                 model: newAgentChoice.model,
                 effort: newAgentChoice.effort,
-                saveAsDefault: newAgentChoice.saveAsDefault,
+                saveAsDefault: space.projectWorktree && newAgentChoice.saveAsDefault,
               }),
           },
           t("Start"),
@@ -619,32 +694,43 @@ function renderNewAgent(tabId: string | null): HTMLElement {
 
 // ---------- 對話頁 ----------
 
-const terminalDrawer: TerminalDrawer = new TerminalDrawer(send, () => render());
+const terminalMirror = new TerminalMirror(send);
 
 const chat: ChatView = new ChatView({
   send,
   persist,
+  persistDraft: (paneId) => {
+    persist();
+    send({ type: 'conversationDraft', paneId, draft: drafts[paneId] });
+  },
   h,
   icon,
   agent: (paneId) => findAgent(paneId)?.agent,
   preset: presetFor,
   drafts,
-  terminalDrawer,
+  terminalMirror,
   saveMemory: (paneId, message, messageIndex, selectedText) => taskView.openMemory(paneId, message, messageIndex, selectedText),
   readOnly: (paneId) => taskView.readOnlyReason(paneId),
 });
 
 const taskView: TaskView = new TaskView({
   h, icon, send, persist, chat,
+  pinned: Boolean(editorPaneId),
   state: () => state,
   title: tabTitle,
   paneToolbar: renderPaneToolbar,
-  openAgent: (paneId) => { if (route?.view !== 'pane' || route.paneId !== paneId) chat.clearTranscript(); go({ view: 'pane', paneId }); },
+  openAgent: (paneId) => {
+    if (editorPaneId && paneId !== editorPaneId) {
+      send({ type: 'openConversationEditor', paneId, draft: drafts[paneId] });
+      return;
+    }
+    if (route?.view !== 'pane' || route.paneId !== paneId) chat.clearTranscript();
+    go({ view: 'pane', paneId });
+  },
   openTab: (tabId) => go({ view: 'tab', tabId }),
   draftMark: (paneId) => (hasDraft(paneId) ? draftMark() : null),
   history: () => go({ view: 'history' }),
-  newAgent: (tabId) => go({ view: 'newAgent', tabId }),
-  onChatLeave: () => terminalDrawer.close(),
+  newAgent: (tabId) => go({ view: 'newAgent', tabId, spaceId: findTab(tabId)?.spaceId }),
 }, taskUi);
 
 const settingsView = new SettingsView({ h, icon, send, back: () => go({ view: 'history' }) });
@@ -652,37 +738,50 @@ const settingsView = new SettingsView({ h, icon, send, back: () => go({ view: 'h
 function renderPaneToolbar(paneId: string): HTMLElement {
   const found = findAgent(paneId);
   const agent = found?.agent;
-  const screenOn = chat.screenOpen.has(paneId);
+  const keysOpen = chat.terminalKeysOpen.has(paneId);
   return toolbar(
       agent ? agentTitle(agent) : paneId,
       null,
       agent ? statusDot(agent.status) : null,
+      !editorPaneId ? h(
+        'button',
+        {
+          type: 'button',
+          class: 'icon-button conversation-editor-button',
+          title: t("Open conversation in editor"),
+          'aria-label': t("Open conversation in editor"),
+          onclick: () => send({ type: 'openConversationEditor', paneId, draft: drafts[paneId] }),
+        },
+        icon('external'),
+      ) : null,
       h(
         'button',
         {
-          class: `icon-button ${screenOn ? 'toggled' : ''}`,
-          title: t("Show terminal output and keys"),
-          'aria-label': t("Show terminal output and keys"),
-          'aria-pressed': String(screenOn),
+          class: `icon-button ${terminalMirror.isOpen && terminalMirror.currentPaneId === paneId ? 'toggled' : ''}`,
+          title: t("Toggle live terminal"),
+          'aria-label': t("Toggle live terminal"),
+          'aria-pressed': String(terminalMirror.isOpen && terminalMirror.currentPaneId === paneId),
           onclick: () => {
-            if (screenOn) chat.screenOpen.delete(paneId);
-            else chat.screenOpen.add(paneId);
-            send({ type: 'showScreen', paneId, show: !screenOn });
+            terminalMirror.toggle(paneId);
             render();
           },
         },
-        icon('terminal'),
+        icon('monitor'),
       ),
       h(
         'button',
         {
-          class: `icon-button ${terminalDrawer.isOpen && terminalDrawer.currentPaneId() === paneId ? 'toggled' : ''}`,
-          title: t("Toggle live terminal (ANSI)"),
-          'aria-label': t("Toggle live terminal (ANSI)"),
-          'aria-pressed': String(terminalDrawer.isOpen && terminalDrawer.currentPaneId() === paneId),
-          onclick: () => terminalDrawer.toggle(paneId),
+          class: `icon-button ${keysOpen ? 'toggled' : ''}`,
+          title: t("Terminal keys"),
+          'aria-label': t("Terminal keys"),
+          'aria-pressed': String(keysOpen),
+          onclick: () => {
+            if (keysOpen) chat.terminalKeysOpen.delete(paneId);
+            else chat.terminalKeysOpen.add(paneId);
+            render();
+          },
         },
-        icon('monitor'),
+        icon('command'),
       ),
       h(
         'button',
@@ -690,12 +789,9 @@ function renderPaneToolbar(paneId: string): HTMLElement {
           class: 'icon-button',
           title: t("Open in VS Code terminal (hc attach)"),
           'aria-label': t("Open in VS Code terminal (hc attach)"),
-          onclick: () => {
-            if (terminalDrawer.isOpen) terminalDrawer.close();
-            send({ type: 'openNativeTerminal', paneId });
-          },
+          onclick: () => send({ type: 'openNativeTerminal', paneId }),
         },
-        icon('external'),
+        icon('terminal'),
       ),
       h('button', { class: 'icon-button', title: t("Rename"), 'aria-label': t("Rename"), onclick: () => send({ type: 'renamePane', paneId }) }, icon('edit')),
       h('button', { class: 'icon-button', title: t("Close pane"), 'aria-label': t("Close pane"), onclick: () => send({ type: 'closePane', paneId }) }, icon('trash')),
@@ -705,10 +801,7 @@ function renderPaneToolbar(paneId: string): HTMLElement {
 
 function renderPane(paneId: string): HTMLElement {
   const found = findAgent(paneId);
-  if (found) {
-    terminalDrawer.syncPane(paneId);
-    return taskView.mount(found.tab, paneId);
-  }
+  if (found) return taskView.mount(found.tab, paneId);
   return h('main', { class: 'empty' }, h('span', { class: 'spinner' }), t("Loading agent…"));
 }
 
