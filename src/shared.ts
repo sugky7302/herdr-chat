@@ -241,6 +241,7 @@ export type FromWebview =
   | { type: 'closePane'; paneId: string }
   | { type: 'complete'; requestId: number; paneId: string; trigger: '/' | '@'; query: string }
   | { type: 'pickFiles'; paneId: string }
+  | { type: 'attachClipboardFiles'; paneId: string }
   | { type: 'dropUris'; paneId: string; uris: string[] }
   | { type: 'dropFiles'; paneId: string; files: { name: string; base64: string }[] }
   | { type: 'refreshCommands'; paneId: string }

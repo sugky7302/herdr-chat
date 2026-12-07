@@ -1338,6 +1338,32 @@ export class Controller implements vscode.Disposable {
     return (uris ?? []).map((uri) => uri.fsPath);
   }
 
+  /**
+   * 讀取系統剪貼簿上的檔案路徑。webview 看不到檔案剪貼簿（只有檔名文字），
+   * 所以由 host 讀：macOS 用 osascript 取「class furl」，其他平台退回 pbpaste 的純文字路徑。
+   */
+  async clipboardFiles(): Promise<string[]> {
+    const candidates: string[] = [];
+    if (process.platform === 'darwin') {
+      const furl = await run('osascript', ['-e', 'POSIX path of (the clipboard as «class furl»)']).catch(() => null);
+      if (furl?.stdout) candidates.push(...String(furl.stdout).split('\n'));
+    }
+    if (!candidates.length) {
+      const paste = await run(process.platform === 'win32' ? 'powershell' : 'pbpaste',
+        process.platform === 'win32' ? ['-NoProfile', '-Command', 'Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }'] : [])
+        .catch(() => null);
+      if (paste?.stdout) candidates.push(...String(paste.stdout).split('\n'));
+    }
+    const found: string[] = [];
+    for (const raw of candidates) {
+      const file = raw.trim();
+      if (!file) continue;
+      const stat = await fs.stat(file).catch(() => null);
+      if (stat) found.push(file);
+    }
+    return [...new Set(found)];
+  }
+
   /** 拖曳進來的檔案沒有路徑（例如從 Finder 或剪貼簿），先存到暫存資料夾。 */
   async saveDroppedFiles(files: { name: string; base64: string }[]): Promise<string[]> {
     const dir = path.join(os.tmpdir(), 'herdr-vscode', String(Date.now()));

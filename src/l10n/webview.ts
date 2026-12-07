@@ -79,6 +79,7 @@ export const webviewMessages: Record<string, string> = {
   "Archived history": "封存紀錄",
   "Archived tasks": "已封存的問題",
   "Archived · {0}": "已封存 · {0}",
+  "Attach clipboard file": "附加剪貼簿中的檔案",
   "Attach files": "附加檔案",
   "Awaiting action": "等待操作",
   "Awaiting explicit report": "等待明確回報",

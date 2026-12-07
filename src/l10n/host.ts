@@ -79,6 +79,7 @@ export const hostMessages: Record<string, string> = {
   "Updated {0} / commands.": "已更新 {0} 個 / 指令。",
   "Use the confirmation options or open this terminal in Herdr to respond.": "請選取確認選項，或在 Herdr 開啟這個終端機後回應。",
   "Wait until the agent is idle before refreshing its command list.": "請等 agent 空閒後再更新指令清單。",
+  "No file was found on the clipboard.": "剪貼簿上沒有檔案。",
   "Wait until the agent is idle before switching model or effort.": "請等 agent 空閒後再切換 model 或 effort。",
   "Waiting for the new planner to explicitly accept the handoff. Complete the handoff first.": "正在等待新規劃者明確接受交接，請先完成接手。",
   "herdr closed the connection before responding to {0}": "herdr 在回應 {0} 前關閉連線",

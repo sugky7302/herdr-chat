@@ -573,8 +573,9 @@ export class ChatView {
 
     const toolbar: HTMLElement[] = [
       h('button', { type: 'button', class: 'tool-button', title: t("Attach files"), 'aria-label': t("Attach files"), onclick: () => send({ type: 'pickFiles', paneId }) }, icon('attach')),
+      h('button', { type: 'button', class: 'tool-button', title: t("Attach clipboard file"), 'aria-label': t("Attach clipboard file"), onclick: () => send({ type: 'attachClipboardFiles', paneId }) }, icon('clipboard')),
       h('button', { type: 'button', class: 'tool-button trigger', title: t("Mention a file (@)"), 'aria-label': t("Mention a file"), onclick: () => insertTrigger('@') }, '@'),
-      h('button', { type: 'button', class: `tool-button trigger ${this.actionMenuOpen ? 'open' : ''}`, title: t("Commands (/)"), 'aria-label': t("Commands"), 'aria-expanded': String(this.actionMenuOpen), onclick: (event: MouseEvent) => {
+      h('button', { type: 'button', class: `tool-button trigger action-trigger ${this.actionMenuOpen ? 'open' : ''}`, title: t("Commands (/)"), 'aria-label': t("Commands"), 'aria-expanded': String(this.actionMenuOpen), onclick: (event: MouseEvent) => {
         event.stopPropagation();
         this.toggleActionMenu(paneId);
       } }, '/'),
@@ -988,14 +989,16 @@ export class ChatView {
       // 必須無條件 preventDefault，否則 drop 不會觸發。
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-      if (document.body.classList.contains('dragging')) arm();
+      const types = Array.from(event.dataTransfer?.types ?? []);
+      diagnostic(`types: ${types.join(', ') || '(empty)'}`);
+      if (looksLikeFiles(event)) document.body.classList.add('dragging');
+      arm();
     });
     window.addEventListener('dragleave', (event) => {
       // 只有真的離開視窗（relatedTarget 為 null）才收起；子元素間移動由 watchdog 續命。
       if (!event.relatedTarget) reset();
     });
     window.addEventListener('dragend', reset);
-    window.addEventListener('blur', reset);
     document.addEventListener('mouseup', reset, true);
     window.addEventListener('drop', (event) => {
       reset();
@@ -1110,7 +1113,8 @@ export class ChatView {
   private renderCompletion(): void {
     const popup = this.composer?.querySelector<HTMLElement>('.completion');
     if (!popup) return;
-    const slashBtn = this.composer?.querySelector<HTMLElement>('.tool-button.trigger:nth-of-type(3)');
+    // 用固定類別找 `/` 按鈕，不要靠位置（中間新增按鈕會位移）。
+    const slashBtn = this.composer?.querySelector<HTMLElement>('.tool-button.action-trigger');
     if (slashBtn) {
       slashBtn.classList.toggle('open', this.actionMenuOpen);
       slashBtn.setAttribute('aria-expanded', String(this.actionMenuOpen));
