@@ -110,7 +110,7 @@ export class ChatView {
     this.composingElement = null;
     this.composerParts = null;
     this.messages = this.host.h('div', { class: 'messages', role: 'log', 'aria-live': 'polite' });
-    this.messages.addEventListener('scroll', () => this.syncScrollButton());
+    this.messages.addEventListener('scroll', () => this.onMessagesScroll());
     this.scrollButton = this.host.h(
       'button',
       {
@@ -141,6 +141,34 @@ export class ChatView {
     this.atBottom = true;
     this.messages.scrollTop = this.messages.scrollHeight;
     this.syncScrollButton();
+    this.syncStickyTurns();
+  }
+
+  private scrollFrame: number | undefined;
+
+  /** 捲動時同步「回到最新」按鈕與固定問題的收合狀態（一次畫格只算一次）。 */
+  private onMessagesScroll(): void {
+    this.syncScrollButton();
+    if (this.scrollFrame !== undefined) return;
+    this.scrollFrame = window.requestAnimationFrame(() => {
+      this.scrollFrame = undefined;
+      this.syncStickyTurns();
+    });
+  }
+
+  /**
+   * 問題固定在上方時只留 3 行，其餘用省略號，避免佔用閱讀空間。
+   * 無法用 scroll-state 容器查詢時（舊版 Chromium）以幾何位置判斷。
+   */
+  private syncStickyTurns(): void {
+    const messages = this.messages;
+    if (!messages) return;
+    const top = messages.getBoundingClientRect().top;
+    for (const turn of messages.querySelectorAll<HTMLElement>('.exchange > .turn.user')) {
+      const rect = turn.getBoundingClientRect();
+      const stuck = rect.top <= top + 1 && rect.bottom > top;
+      turn.classList.toggle('stuck', stuck);
+    }
   }
 
   /** 同步「回到最新」按鈕：離開底端才顯示；工作中圖示改成跳舞的點點。 */
@@ -181,6 +209,7 @@ export class ChatView {
     // 原本就在底端（或第一次載入）才自動跟隨，使用者往上捲時不打斷閱讀。
     if (this.atBottom) this.messages.scrollTop = this.messages.scrollHeight;
     this.syncScrollButton();
+    this.syncStickyTurns();
   }
 
   /** 依使用者訊息切回合。每回合的工具與中間回覆摺疊成「執行過程」，只保留最終回覆。 */
@@ -262,8 +291,22 @@ export class ChatView {
 
   private renderUserMessage(message: ChatMessage): HTMLElement {
     const { h } = this.host;
+    const exchange = this.messages;
     return h('div', { class: 'turn user', 'aria-label': t("Your message") },
-      h('div', { class: 'bubble' }, h('div', { class: 'bubble-text' }, message.text)),
+      h('div', {
+        class: 'bubble',
+        title: message.text,
+        onclick: () => {
+          // 固定在上方且被收合時，點一下捲回這則問題的開頭。
+          const turn = exchange?.querySelectorAll<HTMLElement>('.exchange > .turn.user');
+          const self = Array.from(turn ?? []).find((item) => item.textContent === message.text);
+          if (!self || !self.classList.contains('stuck') || !exchange) return;
+          const group = self.parentElement;
+          if (!group) return;
+          const offset = group.getBoundingClientRect().top - exchange.getBoundingClientRect().top;
+          exchange.scrollTo({ top: exchange.scrollTop + offset, behavior: 'smooth' });
+        },
+      }, h('div', { class: 'bubble-text' }, message.text)),
     );
   }
 

@@ -718,6 +718,14 @@ a { color: var(--vscode-textLink-foreground); }
   z-index: 3;
   background: var(--vscode-sideBar-background, var(--vscode-editor-background));
 }
+/* 固定在上方時只留 3 行，其餘以省略號收尾，避免佔滿閱讀空間。 */
+.turn.user.stuck .bubble-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.turn.user.stuck .bubble { cursor: pointer; box-shadow: 0 4px 8px -6px rgba(0, 0, 0, 0.45); }
 
 /* markdown 排版 */
 .markdown p { margin: 0 0 0.6em; }
