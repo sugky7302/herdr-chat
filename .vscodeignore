@@ -9,3 +9,4 @@ docs/**
 !docs/repository/herdr-core-migration/SESSION-HOOKS.md
 .github/skills/**
 .code-review-graph/**
+.claude/**
