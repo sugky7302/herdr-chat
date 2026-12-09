@@ -3,9 +3,31 @@ import assert from 'node:assert/strict';
 import { agentName, buildShellCommand, buildStartArgs, normalizePresets, presetForKind, switchCommand } from '../src/presets.ts';
 
 test('啟動參數依序放入固定參數、模型與 effort', () => {
-  const preset = { id: 'codex', label: 'Codex', kind: 'codex', args: ['--search'], modelArgs: ['-m', '{model}'], effortArgs: ['-c', 'model_reasoning_effort="{effort}"'] };
+  const preset = { id: 'claude', label: 'Claude', kind: 'claude', args: ['--search'], modelArgs: ['-m', '{model}'], effortArgs: ['-c', 'model_reasoning_effort="{effort}"'] };
   assert.deepEqual(buildStartArgs(preset, 'gpt-6.1-sol', 'high'), ['--search', '-m', 'gpt-6.1-sol', '-c', 'model_reasoning_effort="high"']);
   assert.deepEqual(buildStartArgs(preset), ['--search']);
+});
+
+test('原生與自訂 Codex 指令停用背景服務，並保留模型與推理參數', () => {
+  for (const source of [{ kind: 'codex' }, { command: 'codex' }]) {
+    const preset = { id: 'coding', label: 'Codex', ...source, args: ['--search'], modelArgs: ['-m', '{model}'], effortArgs: ['-c', 'model_reasoning_effort="{effort}"'] };
+    assert.deepEqual(buildStartArgs(preset, 'gpt-6.1-sol', 'high'), [
+      '--no-daemon', '--search', '-m', 'gpt-6.1-sol', '-c', 'model_reasoning_effort="high"',
+    ]);
+    assert.deepEqual(preset.args, ['--search']);
+  }
+  assert.deepEqual(buildStartArgs({ id: 'codex', label: 'Codex', kind: 'codex' }), ['--no-daemon']);
+  assert.equal(buildShellCommand({ id: 'custom', label: 'Codex', command: 'codex' }), 'codex --no-daemon');
+});
+
+test('Codex 不重複加入停用旗標，也不改寫其他或複合指令', () => {
+  const args = ['--search', '--no-daemon'];
+  assert.deepEqual(buildStartArgs({ id: 'codex', label: 'Codex', kind: 'codex', args }), args);
+  assert.equal(buildShellCommand({ id: 'custom', label: 'Codex', command: 'codex', args }), 'codex --search --no-daemon');
+  for (const command of ['claude', 'echo codex', 'codex | tee output']) {
+    assert.equal(buildShellCommand({ id: 'custom', label: '自訂', command }), command);
+  }
+  assert.deepEqual(buildStartArgs({ id: 'codex', label: '自訂', command: 'other-agent' }), []);
 });
 
 test('自訂指令會正確加上 shell 引號', () => {

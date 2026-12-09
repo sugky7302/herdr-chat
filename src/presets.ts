@@ -62,11 +62,16 @@ function fill(template: string[] | undefined, key: string, value: string | undef
 
 /** 組出啟動 agent 的參數：固定參數、模型參數、effort 參數。 */
 export function buildStartArgs(preset: AgentPreset, model?: string, effort?: string): string[] {
-  return [
+  const args = [
     ...(preset.args ?? []),
     ...fill(preset.modelArgs, 'model', model),
     ...fill(preset.effortArgs, 'effort', effort),
   ];
+  // 每個終端機直接使用目前登入與環境，避免共用背景服務沿用其他驗證狀態。
+  if ((preset.kind === 'codex' || preset.command?.trim() === 'codex') && !args.includes('--no-daemon')) {
+    args.unshift('--no-daemon');
+  }
+  return args;
 }
 
 /** 把參數轉成可以直接貼進 shell 的字串。 */

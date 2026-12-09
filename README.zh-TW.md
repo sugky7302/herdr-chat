@@ -89,6 +89,10 @@ Space 清單顯示目前連線的 Herdr Core 上的專案。開啟任一 Space �
 
 清單列出已知的 CLI 選項與安裝說明。請另行安裝並登入要使用的 CLI。
 
+Codex 的原生 `kind: "codex"` 與自訂 `command: "codex"` 會自動加入 `--no-daemon`，讓該終端機直接使用目前的登入資料與環境。這可避開共用背景服務造成的登入狀態不一致，例如 `codex login status` 顯示 ChatGPT，但 `/usage` 仍要求登入。若使用絕對路徑或包裝指令，請在啟動參數 `args` 加入 `"--no-daemon"`。
+
+空白終端機中的手動指令不經過上述啟動選項。在這類終端機中，請執行 `codex --no-daemon`。已開啟的 Codex 工作階段須退出後重新啟動，才會套用新參數。
+
 ### Agent session hooks
 
 選配的 `SessionStart` hook 可提供確切的 session ID 與對話紀錄路徑。若要設定 Codex 或 Claude Code，請參閱 [session hook 設定](docs/repository/herdr-core-migration/SESSION-HOOKS.md)。

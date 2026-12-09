@@ -62,6 +62,20 @@ function controller() {
   return result;
 }
 
+test('控制器的原生與自訂 Codex 啟動均停用背景服務', async () => {
+  const c = controller() as any;
+  const launches: any[] = [];
+  c.client = { launch: async (options: unknown) => { launches.push(options); return 'codex-pane'; } };
+  await c.launchPreset({ id: 'native', label: 'Codex', kind: 'codex', args: ['--search'] }, '/repo/a', 'tab-a');
+  await c.launchPreset({ id: 'custom', label: 'Codex', command: 'codex', args: ['--search'] }, '/repo/a', 'tab-a');
+  assert.equal(launches[0].agent, 'codex');
+  assert.equal(launches[0].args.filter((arg: string) => arg === '--no-daemon').length, 1);
+  assert.equal(launches[0].args.at(-1), '--search');
+  assert.equal(launches[1].line, 'codex --no-daemon --search');
+  assert.equal(launches[1].cwd, '/repo/a');
+  assert.equal(launches[1].tabId, 'tab-a');
+});
+
 test('opening a task keeps its original checkout while collaboration initialization and a worktree switch overlap', async () => {
   const c = controller();
   const ready = deferred();

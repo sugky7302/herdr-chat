@@ -1012,8 +1012,6 @@ export class Controller implements vscode.Disposable {
     const command = executableForKind(preset.kind);
     if (!command) throw new Error(t("Set an executable command for the agent preset {0}.", preset.label));
     const args = buildStartArgs(preset, model, effort);
-    // hc --skill 要求 Codex 保留終端機環境，讓協作與 SessionStart 能識別目前終端機。
-    if (preset.kind === 'codex' && !args.includes('--no-daemon')) args.unshift('--no-daemon');
     // Pi 以擴充功能產生的 session ID 啟動，聊天畫面才能找到這個 pane 的對話紀錄。
     if (preset.kind === 'pi' && !args.some((arg) => /^--(session|session-id|continue|resume|fork|no-session)$|^-[cr]$/.test(arg))) {
       const session = randomUUID();
